@@ -4,20 +4,18 @@ const PLUGIN = 'todo'
 const TOOL = 'mcp__todo__todos'
 const pane = { title: '', isFocused: false, bodyColumns: 48, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} } as const
 const band = { hasSurvey: false, isWorking: true, maxRows: 4, bodyColumns: 100, scroll: { offset: 0, bodyRows: 4 }, view: {} } as const
-const KEY = 'project:/repo'
 
-type On = Parameters<typeof mock.store>[0]
+type On = Parameters<typeof mock.clock>[0]
 
 // Stands in for the engine: registered before the test's first call on $.
-// The store is a Map the test can write to, as another session would.
-const stub = (on: On, stored: Record<string, unknown> = {}) => {
+// Any store write is recorded: your tasks belong to the session and are never stored.
+const stub = (on: On) => {
   const clock = mock.clock(on, { now: 1_000 })
-  const store = new Map<string, unknown>(Object.entries(stored))
+  const storeWrites: string[] = []
   const tools: string[] = []
   const opened: unknown[] = []
-  on('store.get', (_$, e) => ({ value: store.get(e.key) }))
   on('store.set', (_$, e) => {
-    store.set(e.key, e.value)
+    storeWrites.push(e.key)
     return { value: undefined }
   })
   on('command.register', (_$, e) => ({ value: { command: e.name } }))
@@ -25,7 +23,6 @@ const stub = (on: On, stored: Record<string, unknown> = {}) => {
     tools.push(e.name)
     return { value: { tool: `mcp__todo__${e.name}` } }
   })
-  on('session.root', () => ({ value: '/repo' }))
   on('ui.panes', () => ({ value: [] }))
   on('ui.open', (_$, e) => {
     opened.push(e)
@@ -33,15 +30,15 @@ const stub = (on: On, stored: Record<string, unknown> = {}) => {
   })
   on('ui.focus', () => ({ value: {} }) as never)
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
-  return { clock, store, tools, opened }
+  return { clock, storeWrites, tools, opened }
 }
 
 const begin = ($: { session: { start: (e: never) => Promise<unknown> } }) =>
   $.session.start({ source: 'startup', cwd: '/repo', surface: null, isInteractive: true } as never)
 
 // The common case: nothing else stubbed.
-const start = async ($: Parameters<typeof begin>[0], on: On, stored?: Record<string, unknown>) => {
-  const env = stub(on, stored)
+const start = async ($: Parameters<typeof begin>[0], on: On) => {
+  const env = stub(on)
   await begin($)
   return env
 }
@@ -150,8 +147,8 @@ test('a refused built-in call changes nothing in the pane', async ($, on) => {
   await ui.unmount()
 })
 
-test('your tasks are added, cycled, removed and kept in the store for this project', async ($, on) => {
-  const { store } = await start($, on, { 'project:/other': [{ id: 'x', content: 'Other repo task', status: 'pending', createdAt: 0 }] })
+test('your tasks are added, cycled and removed, for this session only', async ($, on) => {
+  const { storeWrites } = await start($, on)
 
   expect(await $.command.run({ command: 'todo', args: 'add Write release notes' } as never)).toMatchObject({ text: 'Added: Write release notes' })
   const ui = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'Pane', requestId: 'todo', props: pane })
@@ -159,39 +156,25 @@ test('your tasks are added, cycled, removed and kept in the store for this proje
   // The field is drawn fresh for the next task.
   expect(await ui.find({ key: 'add-1' })).toBeDefined()
   expect(await ui.find({ text: /Your tasks · 2 open/ })).toBeDefined()
-  expect(await ui.find({ text: /Other repo task/ })).toBeUndefined()
 
-  const stored = store.get(KEY) as { id: string; content: string; status: string }[]
-  expect(stored.map(t => t.content)).toEqual(['Write release notes', 'Book the demo'])
+  const keys = async (prefix: string) =>
+    (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '').filter(k => k.startsWith(prefix))
+  const [first, second] = await keys('mine-')
 
-  // Pressing a task starts it; it counts as in progress and shows in the band.
-  await ui.press({ key: `mine-${stored[0]!.id}` })
+  // Pressing a task starts it; it counts as in progress.
+  await ui.press({ key: first! })
   expect(await ui.find({ text: /In progress · 1/ })).toBeDefined()
-  expect((store.get(KEY) as { status: string }[])[0]?.status).toBe('in_progress')
+  expect(await ui.find({ text: /you · 0:00/ })).toBeDefined()
 
   expect(await $.command.run({ command: 'todo', args: 'done 1' } as never)).toMatchObject({ text: 'Done: Write release notes' })
   expect(await ui.find({ text: /Done · 1/ })).toBeDefined()
   expect(await $.command.run({ command: 'todo', args: 'clear' } as never)).toMatchObject({ text: 'Cleared 1 done task.' })
+  expect(await ui.find({ text: /Write release notes/ })).toBeUndefined()
 
-  await ui.press({ key: `rm-${stored[1]!.id}` })
-  expect(store.get(KEY)).toEqual([])
+  await ui.press({ key: second!.replace('mine-', 'rm-') })
+  expect(await ui.find({ text: /No tasks yet/ })).toBeDefined()
   expect(await $.command.run({ command: 'todo', args: 'rm 3' } as never)).toMatchObject({ text: expect.stringMatching(/There's no task 3/) })
-  await ui.unmount()
-})
-
-test('tasks stored by an earlier session load, and another session\'s add shows up', async ($, on) => {
-  const { clock, store } = await start($, on, { [KEY]: [{ id: 'a', content: 'From yesterday', status: 'pending', createdAt: 0 }, { bad: true }] })
-  const ui = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'Pane', requestId: 'todo', props: pane })
-  expect(await ui.find({ text: /From yesterday/ })).toBeDefined()
-  expect(await ui.find({ text: /Your tasks · 1 open/ })).toBeDefined()
-
-  // Another session writes the store; the pane picks it up on its next read.
-  store.set(KEY, [
-    { id: 'a', content: 'From yesterday', status: 'pending', createdAt: 0 },
-    { id: 'b', content: 'From the other window', status: 'pending', createdAt: 1 },
-  ])
-  await clock.advance(5_000)
-  expect(await ui.find({ text: /From the other window/ })).toBeDefined()
+  expect(storeWrites).toEqual([])
   await ui.unmount()
 })
 

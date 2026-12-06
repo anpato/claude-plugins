@@ -8,7 +8,7 @@ It shows three things:
   and for how long.
 - **Claude's lists**: the plan Claude keeps for the current work, and one list for each subagent,
   titled with its task. A subagent's list is marked `ended` when the subagent finishes.
-- **Your tasks**: a list of your own for this project, kept between sessions.
+- **Your tasks**: a list of your own for this session.
 
 A one-line band above the prompt shows how many tasks are in progress and what the first one is.
 
@@ -25,9 +25,8 @@ its last change.
 
 ## Your tasks
 
-Kept per project (the session's root folder) in the plugin's store, so every session in that
-project sees the same list. The pane re-reads the store every 5 seconds and just before each
-change, so a change made in another window isn't lost.
+Your tasks belong to the session: they stay through `/reload-plugins`, and are gone when the
+session ends. Nothing is written to disk.
 
 In the pane, type in the field and press Enter to add a task. Press a task to move it from to do,
 to in progress, to done. Press `×` to remove it.

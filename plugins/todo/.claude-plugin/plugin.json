@@ -1,7 +1,7 @@
 {
   "name": "todo",
-  "description": "A live pane of tasks in progress: Claude's task list, each subagent's, and your own per-project tasks, with a band above the prompt. /todo opens it.",
-  "version": "0.1.0",
+  "description": "A live pane of tasks in progress: Claude's task list, each subagent's, and your own tasks for the session, with a band above the prompt. /todo opens it.",
+  "version": "0.2.0",
   "author": {
     "name": "apato"
   },

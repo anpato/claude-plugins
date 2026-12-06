@@ -7,7 +7,6 @@ import {
   USAGE,
   applyTaskCreate,
   applyTaskUpdate,
-  asStatus,
   cycleStatus,
   expire,
   formatDuration,
@@ -25,13 +24,10 @@ const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', 
 const WORKING_COLOR = '#61afef'
 const DONE_COLOR = '#5fb87a'
 const PANE_PADDING = 1
-// Other sessions in this project may change your tasks: re-read them this often.
-const STORE_POLL_MS = 5000
 
 const claude = atom({ plugin: 'todo', key: 'claude' } as const, [])
 const titles = atom({ plugin: 'todo', key: 'titles' } as const, {})
 const mine = atom({ plugin: 'todo', key: 'mine' } as const, [])
-const projectKey = atom({ plugin: 'todo', key: 'projectKey' } as const, '')
 const tick = atom({ plugin: 'todo', key: 'tick' } as const, 0)
 const isDoneCollapsed = atom({ plugin: 'todo', key: 'isDoneCollapsed' } as const, true)
 const hasAutoOpened = atom({ plugin: 'todo', key: 'hasAutoOpened' } as const, false)
@@ -44,16 +40,6 @@ const TOOL_DESCRIPTION =
   '(pending, in_progress or completed) and `activeForm`, the step as it reads while running ' +
   '("Running the tests"). Call it when you make the plan and when a step starts or finishes; keep ' +
   'one item in_progress at a time.'
-
-// Your tasks as stored, malformed entries dropped.
-const parseMine = (raw: unknown): MyTask[] =>
-  Array.isArray(raw)
-    ? raw.filter(
-        (t): t is MyTask =>
-          typeof t === 'object' && t !== null && typeof t.id === 'string' && typeof t.content === 'string' &&
-          asStatus(t.status) !== undefined && typeof t.createdAt === 'number',
-      )
-    : []
 
 const openPane = ($: EngineInterface) => $.ui.open({ id: PANE, title: 'Todo', columns: 48 })
 
@@ -68,15 +54,10 @@ const focusOn = async ($: EngineInterface, key: string) => {
   }
 }
 
-// Reads the store fresh, applies `change` and writes it back, so a task another
-// session added in the meantime is kept.
+// Your tasks live in session state: they survive a plugin reload, not the session.
 const changeMine = async ($: EngineInterface, change: (list: MyTask[], now: number) => MyTask[]) => {
-  const key = await read($, projectKey)
-  if (key === '') return
   const now = await $.clock.now()
-  const next = change(parseMine(await $.store.get(key)), now)
-  await $.store.set(key, next)
-  await update($, mine, () => next)
+  await update($, mine, list => change(list, now))
 }
 
 const addMine = ($: EngineInterface, text: string) =>
@@ -145,19 +126,8 @@ export const register: Register = (on, options) => {
       })
     }
 
-    const key = `project:${await $.session.root()}`
-    await update($, projectKey, () => key)
-    const stored = parseMine(await $.store.get(key))
-    await update($, mine, () => stored)
-
-    let polledAt = await $.clock.now()
     $.clock.every(1000, async () => {
       const now = await $.clock.now()
-      if (now - polledAt >= STORE_POLL_MS) {
-        polledAt = now
-        const fresh = parseMine(await $.store.get(key))
-        if (JSON.stringify(fresh) !== JSON.stringify(await read($, mine))) await update($, mine, () => fresh)
-      }
       const lists = await read($, claude)
       if (inProgress(lists, await read($, mine)).length > 0) await update($, tick, n => n + 1)
       const kept = expire(lists, now)
