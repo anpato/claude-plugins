@@ -22,7 +22,7 @@ export type ClaudeList = {
   endedAt?: number
 }
 
-// A task of your own, kept per project in the plugin's store.
+// A task of your own, kept for this session.
 export type MyTask = {
   id: string
   content: string
@@ -45,8 +45,6 @@ declare module 'claude-code' {
       // Subagent titles by agentId, from their Agent call's description.
       titles: Record<string, string>
       mine: MyTask[]
-      // The store key of this project's tasks.
-      projectKey: string
       tick: number
       isDoneCollapsed: boolean
       // Opened by itself once this session, so it doesn't reopen after a close.
