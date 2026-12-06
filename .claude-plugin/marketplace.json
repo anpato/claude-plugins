@@ -75,6 +75,13 @@
       ]
     },
     {
+      "name": "todo",
+      "source": "./plugins/todo",
+      "description": "A live pane of tasks in progress: Claude's task list, each subagent's, and your own per-project tasks, with a band above the prompt. /todo opens it.",
+      "category": "productivity",
+      "keywords": ["tasks", "todo", "progress", "pane", "mod"]
+    },
+    {
       "name": "recall",
       "source": "./plugins/recall",
       "description": "Pull a past Claude Code session from any directory into the current one: a /recall pane to browse and search sessions across all projects, plus a skill, both loading a condensed digest as context.",

@@ -1,0 +1,25 @@
+{
+  "name": "todo",
+  "description": "A live pane of tasks in progress: Claude's task list, each subagent's, and your own per-project tasks, with a band above the prompt. /todo opens it.",
+  "version": "0.1.0",
+  "author": {
+    "name": "apato"
+  },
+  "license": "MIT",
+  "keywords": ["tasks", "todo", "progress", "pane", "mod"],
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "autoOpen": {
+      "type": "boolean",
+      "title": "Open the pane when Claude starts a task list",
+      "description": "Opens it once a session, the first time Claude or a subagent writes a list; /todo opens it by hand",
+      "default": true
+    },
+    "claudeTasks": {
+      "type": "boolean",
+      "title": "Give Claude a tool to keep its task list in the pane",
+      "description": "Registers the todos tool. Off, the pane still mirrors TodoWrite, TaskCreate and TaskUpdate when Claude uses them",
+      "default": true
+    }
+  }
+}
