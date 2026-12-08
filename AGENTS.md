@@ -1,18 +1,20 @@
 # claude-plugins
 
-Andre's personal Claude Code plugin marketplace (`apato-plugins`, GitHub `anpato/claude-plugins`). Plugins: `adversary`, `offload`, `recall`, `rubber-ducky`, `squad`, `todo`.
+Andre's personal Claude Code plugin marketplace (`apato-plugins`, GitHub `anpato/claude-plugins`). Plugins: `adversary`, `devx`, `offload`, `recall`, `rubber-ducky`, `squad`, `todo`.
 
 ## Layout
 - `.claude-plugin/marketplace.json`: the catalog; every plugin needs an entry here (`source: ./plugins/<name>`).
 - `plugins/<name>/.claude-plugin/plugin.json`: per-plugin manifest and `version`.
 - `plugins/<name>/skills/<skill>/SKILL.md`: skills (adversary, offload, recall, rubber-ducky).
 - `plugins/{recall,squad,todo}/hooks/`: TypeScript "mod" panes (`register.tsx`, `register.test.ts(x)`, `hooks.json`); types come from `.claude-plugin/types` or `types/`.
-- `plugins/offload/scripts/offload.py`, `plugins/recall/scripts/recall.py`: Python helpers; tests in each plugin's `tests/`.
+- `plugins/offload/scripts/offload.py`, `plugins/recall/scripts/recall.py`, `plugins/devx/scripts/devx.py`: Python helpers; tests in each plugin's `tests/`.
+- `plugins/devx/agents/devx.md`: the only plugin agent here; `plugins/devx/hooks/hooks.json` is a command hook (SessionStart), not a mod pane.
 
 ## Commands
 - `claude plugin validate .` (marketplace) or `claude plugin validate plugins/<name>` (README.md "Developing locally").
 - `python3 -m pytest plugins/offload/tests -q` (plugins/offload/tests/test_offload.py:3).
 - `python3 -I -m unittest discover -s plugins/recall/tests` (plugins/recall/README.md:100).
+- `python3 -I -m unittest discover -s plugins/devx/tests` (plugins/devx/README.md, Tests).
 - `claude plugin test plugins/recall`, `claude plugin test plugins/squad`, `claude plugin test plugins/todo` (README of each).
 
 ## Conventions

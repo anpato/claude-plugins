@@ -1,0 +1,10 @@
+{
+  "name": "devx",
+  "description": "A staff-level developer-experience and platform engineer: find where engineers and their agents lose time, baseline it, set targets, land fixes after approval and re-measure. Measures how effective AI agent sessions are, fixes broken local environments and agent setups, and checks each repo's agent setup at session start.",
+  "version": "0.1.0",
+  "author": {
+    "name": "apato"
+  },
+  "license": "MIT",
+  "keywords": ["devx", "developer-experience", "platform-engineering", "local-development", "performance", "ci", "agents"]
+}

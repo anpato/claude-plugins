@@ -110,6 +110,13 @@
         "codex",
         "cost"
       ]
+    },
+    {
+      "name": "devx",
+      "source": "./plugins/devx",
+      "description": "A staff-level developer-experience and platform engineer: find where engineers and their agents lose time, baseline it, set targets, land fixes after approval and re-measure; fix broken local environments and agent setups.",
+      "category": "productivity",
+      "keywords": ["devx", "developer-experience", "platform-engineering", "local-development", "performance", "ci", "agents"]
     }
   ]
 }
