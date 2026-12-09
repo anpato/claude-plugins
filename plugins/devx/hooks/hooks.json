@@ -1,0 +1,16 @@
+{
+  "description": "devx repo setup check: a few lines of context when the repo's agent setup or toolchain has a known gap, nothing otherwise",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}/scripts/devx.py\" check --hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
