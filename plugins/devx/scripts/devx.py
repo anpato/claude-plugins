@@ -6,17 +6,16 @@ Each subcommand gathers evidence; the agent interprets it. Nothing here changes 
   env       workspace layer, stack, toolchain pins, env-file keys, stale deps, docker
   ports     TCP listeners with the repo each one runs from
   ai        agent setup of a repo: instructions, agents, skills, hooks, MCP, per-repo plugins
-  friction  where agent sessions spent time in this repo (Claude Code transcripts)
-  agents    agent effectiveness: output per session, tool errors, steering, compactions, tokens
+  friction  where agent sessions in this repo lose time: signals (friction bursts, retry loops, slow
+            steps, cold cache, polling, context limits), what each hook costs, waits by tool and command
   bench     time a workflow and keep a ledger; --compare against the baseline
   ci        GitHub Actions duration, failure and rerun rates per workflow (read-only)
-  pr        merged-PR flow: time to first review, review to merge, lead time (read-only)
-  score     one scorecard from the latest bench, friction, ci and pr results
-  check     cheap subset for the SessionStart hook (--hook), silent when the repo is clean
+  check    cheap subset for the SessionStart hook (--hook), silent when the repo is clean
 
 Stdlib only. Text output by default, --json for machine use.
 """
 import argparse
+import functools
 import hashlib
 import json
 import os
@@ -28,6 +27,7 @@ import statistics
 import subprocess
 import sys
 import time
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -55,6 +55,18 @@ FAILED_CONCLUSIONS = {"failure", "timed_out", "startup_failure"}
 CI_MAX_RUN_S = 6 * 3600
 # Tools that wait on a person by design: their time and rejections aren't friction.
 HUMAN_TOOLS = {"AskUserQuestion", "ExitPlanMode", "EnterPlanMode"}
+
+# friction signals, from the DX observability system's definitions; tune here.
+SIGNALS = {
+    "burst_blocks": 3, "burst_window_s": 300,      # friction burst: guard blocks close together
+    "retry_failures": 3, "retry_window_s": 600,    # retry loop: the transcript version of a crash loop
+    "slow_step_s": 60,                             # slow step: an inner-loop call over this
+    "cold_cache_pct": 30,                          # cold cache: turbo hit rate under this
+    "marathon_s": 7200,                            # marathon session
+    "smooth_edits": 20,                            # smooth session: this many edits, no blocks
+}
+# Workflow tags that sit in the edit → feedback loop; a slow one of these is a slow step.
+INNER_TAGS = {"unit tests", "typecheck", "lint", "build", "install", "git commit", "git push", "e2e"}
 
 
 # ---------------------------------------------------------------- helpers
@@ -164,11 +176,6 @@ def state_path(root, name):
     d = STATE_DIR / repo_key(root)
     d.mkdir(parents=True, exist_ok=True)
     return d / name
-
-
-def save_state(root, name, data):
-    data = dict(data, saved_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
-    state_path(root, name).write_text(json.dumps(data, indent=2, default=str))
 
 
 def load_json(path):
@@ -495,6 +502,29 @@ def parse_lsof_cwd(text):
     return cwds
 
 
+TEMP_DIRS = ("/var/folders/", "/private/var/folders/", "/tmp/", "/private/tmp/")
+
+
+def parse_ps(text):
+    """`ps -o pid=,ppid=,comm=` → {pid: (ppid, executable)}."""
+    out = {}
+    for line in text.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            out[int(parts[0])] = (int(parts[1]), parts[2].strip())
+    return out
+
+
+def orphan_reason(cwd, ppid, exe):
+    """Why a listener looks left behind, or None. A directory that's gone, or a binary built into a temp dir
+    (go test, go run) whose parent has exited: launchd (pid 1) adopted it, so nothing will stop it."""
+    if cwd and (any(t in cwd for t in (".orca-trash", "/.Trash/", "(deleted)")) or not Path(cwd).exists()):
+        return "runs from a deleted or trashed directory"
+    if ppid == 1 and exe and exe.startswith(TEMP_DIRS):
+        return "its parent exited (a test or go run binary)"
+    return None
+
+
 def cmd_ports(args):
     rc, out, err = run(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"], timeout=15)
     if rc not in (0, 1):
@@ -504,10 +534,12 @@ def cmd_ports(args):
     if args.port:
         listeners = [entry for entry in listeners if entry["port"] in args.port]
     pids = sorted({entry["pid"] for entry in listeners})
-    cwds = {}
+    cwds, procs = {}, {}
     if pids:
         _, cout, _ = run(["lsof", "-a", "-p", ",".join(map(str, pids)), "-d", "cwd", "-F", "pn"], timeout=15)
         cwds = parse_lsof_cwd(cout)
+        _, pout, _ = run(["ps", "-o", "pid=,ppid=,comm=", "-p", ",".join(map(str, pids))], timeout=15)
+        procs = parse_ps(pout)
     root = resolve_root(args.repo) if args.repo else git_root(os.getcwd())
     expected = {}
     layer = find_layer(root) if root else None
@@ -520,8 +552,9 @@ def cmd_ports(args):
         entry["repo"] = str(main_checkout(r)) if r else None
         entry["worktree"] = str(r) if r and r != Path(entry["repo"]) else None
         entry["expected"] = expected.get(entry["port"])
-        entry["orphan"] = bool(cwd) and (
-            any(t in cwd for t in (".orca-trash", "/.Trash/", "(deleted)")) or not Path(cwd).exists())
+        ppid, exe = procs.get(entry["pid"], (None, None))
+        entry["orphan_reason"] = orphan_reason(cwd, ppid, exe)
+        entry["orphan"] = bool(entry["orphan_reason"])
     listeners.sort(key=lambda e: e["port"])
     data = {"listeners": listeners, "layer": layer}
 
@@ -533,7 +566,7 @@ def cmd_ports(args):
             rows.append([e["port"], e["addr"], e["pid"], (e["command"] or "?")[:18],
                          ("ORPHAN " if e["orphan"] else "") + where, e["expected"] or ""])
         head = ("TCP listeners [your setup] (cwd → repo; 'expected' is from the workspace layer's repos.json; "
-                "ORPHAN = runs from a deleted or trashed directory)\n")
+                "ORPHAN = runs from a deleted or trashed directory, or a test binary whose parent exited)\n")
         return head + table(rows, ["port", "addr", "pid", "command", "runs from", "expected"])
 
     emit(data, args.json, render)
@@ -797,7 +830,7 @@ TAGS = [
     ("git push", re.compile(r"\bgit\s+push\b")),
     ("git fetch/pull", re.compile(r"\bgit\s+(?:fetch|pull)\b")),
     ("typecheck", re.compile(r"\b(?:tsc|tsgo|typecheck)\b")),
-    ("lint", re.compile(r"\b(?:eslint|lint)\b")),
+    ("lint", re.compile(r"\b(?:eslint|lint|go vet)\b")),
     ("unit tests", re.compile(r"\b(?:jest|vitest|pytest|go test|cargo test|npm (?:run )?test)\b")),
     ("e2e", re.compile(r"\b(?:playwright|e2e)\b")),
     ("install", re.compile(r"\b(?:npm (?:ci|install|i)|pnpm install|yarn install|pip install|uv sync|go mod download)\b")),
@@ -817,6 +850,7 @@ PREFIX = re.compile(
     r"|export\s+[A-Za-z_][A-Za-z0-9_]*=\S*\s*(?:&&|;)\s*"
     r"|[A-Za-z_][A-Za-z0-9_]*=(?:\$\((?:[^()]|\([^()]*\))*\)|\"[^\"]*\"|'[^']*'|\S*)\s*(?:&&|;)?\s*"
     r"|timeout\s+\d+[smh]?\s+"
+    r"|(?:/usr/bin/)?time\s+(?:-p\s+)?"
     r"|set\s+-[a-z]+\s*(?:&&|;)\s*"
     r")+"
 )
@@ -825,18 +859,65 @@ DEEP = {"npm": 2, "pnpm": 2, "yarn": 2, "npx": 1, "git": 1, "docker": 1, "kubect
         "pip": 1, "orca": 2, "brew": 1, "bun": 2}
 
 
-def family(command):
-    """A stable, privacy-safe key for a shell command: program + subcommand, no arguments."""
+# A compound command counts under its heaviest step, heaviest first: `gofmt && go vet && go test` waits on the
+# tests, not on gofmt. With none of these, the first step is the family.
+WEIGHT = ["e2e", "unit tests", "build", "install", "typecheck", "lint", "git push", "git commit"]
+
+
+def steps(command):
+    """Split on top-level &&, || and ; (not inside quotes or $(...)). A pipe stays one step: its later stages
+    filter the first. Text from a heredoc on is one step, so a here-document's body is never read as commands."""
+    head, sep, body = command.partition("<<")
+    out, cur, quote, depth, i = [], [], None, 0, 0
+    while i < len(head):
+        c = head[i]
+        if quote:
+            quote = None if c == quote else quote
+        elif c in "'\"":
+            quote = c
+        elif head.startswith("$(", i):
+            depth += 1
+        elif c == ")" and depth:
+            depth -= 1
+        elif not depth and (head.startswith("&&", i) or head.startswith("||", i) or c == ";"):
+            out.append("".join(cur))
+            cur = []
+            i += 1 if c == ";" else 2
+            continue
+        cur.append(c)
+        i += 1
+    out.append("".join(cur) + sep + body)
+    return [x for x in (o.strip() for o in out) if x]
+
+
+def heaviest(parts):
+    def rank(part):
+        tags = tags_for(part)
+        return min((WEIGHT.index(t) for t in tags if t in WEIGHT), default=len(WEIGHT))
+    return min(parts, key=rank)  # min keeps the first of equals
+
+
+def strip_prefix(command):
+    """The command without the setup in front of it (cd, env vars, nvm, timeout, time)."""
     first = re.sub(r"\s*\n\s*", " ; ", command.strip())[:400]
     prev = None
     while prev != first:
         prev = first
         first = PREFIX.sub("", first)
         first = re.sub(r"^\s*(?:&&|\|\||;)\s*", "", first)
+    return first
+
+
+def family(command):
+    """A stable, privacy-safe key for a shell command: program + subcommand, no arguments."""
+    first = strip_prefix(command)
     if re.match(r"^\s*(for|while|until)\b", first):
         return "loop (for/while)"
     if re.match(r"^\s*cat\s*>", first) or re.match(r"^\s*cat\s+<<", first):
         return "write file (heredoc)"
+    parts = steps(first)
+    if len(parts) > 1:
+        return family(heaviest(parts))
     try:
         toks = shlex.split(first, posix=True)
     except ValueError:
@@ -912,7 +993,7 @@ def transcript_files(root, days):
 
 
 def iter_records(path):
-    needles = ('"tool_use"', '"tool_result"', "toolDenialKind")
+    needles = ('"tool_use"', '"tool_result"', "toolDenialKind", '"hook_', '"compact_boundary"')
     try:
         with open(path, "r", errors="replace") as f:
             for line in f:
@@ -926,40 +1007,141 @@ def iter_records(path):
         return
 
 
+ERROR_CLASSES = [
+    ("tool misuse", re.compile(r"has not been read yet|modified since read|does not exist on \{|InputValidationError|"
+                               r"Input validation error|File does not exist|String to replace not found|old_string|"
+                               r"not unique|Invalid tool parameters|No such tool", re.I)),
+    ("hook blocked", re.compile(r"(PreToolUse|PostToolUse|UserPromptSubmit)\S* hook error|blocked by hook", re.I)),
+    ("browser tooling", re.compile(r"browser is already running|No page found|Execution context was destroyed|"
+                                   r"Emulating viewport|locator\.|browserBackend|strict mode violation", re.I)),
+    ("denied", re.compile(r"doesn't want to proceed|denied|not allowed|rejected", re.I)),
+    ("timeout", re.compile(r"timed? ?out|Timeout\w*Error|Timeout \d+ms", re.I)),
+    ("command failed", re.compile(r"^Exit code \d+|exit status|command not found", re.I)),
+]
+
+EDIT_TOOLS = {"Edit", "MultiEdit", "Write", "NotebookEdit"}
+HOOK_KINDS = {"hook_success", "hook_blocking_error", "hook_cancelled"}
+TURBO_CACHED = re.compile(r"Cached:\s+(\d+) cached, (\d+) total")
+HOOK_SCRIPT_EXT = (".sh", ".py", ".ts", ".js", ".cjs", ".mjs", ".rb")
+
+
+def error_class(text):
+    for name, rx in ERROR_CLASSES:
+        if rx.search(text or ""):
+            return name
+    return "other"
+
+
+def result_text(block):
+    c = block.get("content")
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return " ".join(x.get("text", "") for x in c if isinstance(x, dict))
+    return ""
+
+
+@functools.lru_cache(maxsize=256)
+def hook_key(command):
+    """Name a hook by the script it runs, or by its command family. Never by its output.
+
+    Hooks can be long inline scripts and the same few run thousands of times: split on separators (linear,
+    no regex backtracking) and cache per command."""
+    names = [t.rsplit("/", 1)[-1] for t in re.split(r"[\s\"'(){};|&=`]+", command or "")]
+    scripts = [n for n in names if n.endswith(HOOK_SCRIPT_EXT) and len(n) > 3]
+    return scripts[-1] if scripts else (family(command) if command else "?")
+
+
+def bursts(times, n, window):
+    """Non-overlapping runs of n events within window seconds."""
+    times = sorted(times)
+    count, i = 0, 0
+    while i + n <= len(times):
+        if times[i + n - 1] - times[i] <= window:
+            count += 1
+            i += n
+        else:
+            i += 1
+    return count
+
+
 def friction(files, since_ts):
     rows = []
     denials = {}
     human_waits = 0
-    sessions = set()
+    sess = {}
+    hooks = {}
+    caches = []
+
+    def session(sid):
+        return sess.setdefault(sid, {"first": None, "last": None, "edits": 0, "blocks": {}, "fails": {},
+                                     "misuse": 0, "auto_compactions": 0})
+
     for path in files:
         pending = {}
         for d in iter_records(path):
             ts = parse_ts(d.get("timestamp"))
             if ts is None or ts < since_ts:
                 continue
+            s = session(d.get("sessionId"))
+            s["first"] = ts if s["first"] is None else min(s["first"], ts)
+            s["last"] = ts if s["last"] is None else max(s["last"], ts)
+            t = d.get("type")
+            if t == "attachment":
+                a = d.get("attachment") or {}
+                kind = a.get("type")
+                if kind not in HOOK_KINDS:
+                    continue
+                cmd = a.get("command") or (a.get("blockingError") or {}).get("command") or ""
+                key = (a.get("hookName") or a.get("hookEvent") or "?", hook_key(cmd))
+                h = hooks.setdefault(key, {"durs": [], "runs": 0, "blocks": 0, "cancelled": 0})
+                h["runs"] += 1
+                if isinstance(a.get("durationMs"), (int, float)):
+                    h["durs"].append(a["durationMs"] / 1000)
+                if kind == "hook_blocking_error":
+                    h["blocks"] += 1
+                    s["blocks"][a.get("toolUseID") or f"hook@{ts}"] = (ts, f"hook {key[0]} {key[1]}")
+                elif kind == "hook_cancelled":
+                    h["cancelled"] += 1
+                continue
+            if t == "system":
+                if d.get("subtype") == "compact_boundary" and (d.get("compactMetadata") or {}).get("trigger") == "auto":
+                    s["auto_compactions"] += 1
+                continue
             msg = d.get("message") or {}
             content = msg.get("content")
             if not isinstance(content, list):
                 continue
-            if d.get("type") == "assistant":
+            if t == "assistant":
                 for b in content:
                     if b.get("type") == "tool_use":
                         inp = b.get("input") or {}
-                        pending[b.get("id")] = (b.get("name"), inp, ts, d.get("sessionId"))
-            elif d.get("type") == "user":
+                        pending[b.get("id")] = (b.get("name"), inp, ts)
+            elif t == "user":
                 pdec = d.get("permissionDecision") or {}
                 for b in content:
                     if b.get("type") != "tool_result" or b.get("tool_use_id") not in pending:
                         continue
-                    tool, inp, t0, sid = pending.pop(b["tool_use_id"])
-                    sessions.add(sid)
+                    tid = b["tool_use_id"]
+                    tool, inp, t0 = pending.pop(tid)
+                    what = family(inp.get("command", "")) if tool == "Bash" else tool
+                    text = result_text(b)
+                    if tool in EDIT_TOOLS:
+                        s["edits"] += 1
+                    if b.get("is_error"):
+                        cls = error_class(text)
+                        if cls == "tool misuse":
+                            s["misuse"] += 1
+                        elif cls == "hook blocked":
+                            s["blocks"].setdefault(tid, (ts, f"hook on {what}"))
                     if tool in HUMAN_TOOLS:
                         continue
                     kind = d.get("toolDenialKind")
                     if kind or pdec.get("decision") == "reject":
-                        k = (kind or pdec.get("source") or "reject",
-                             family(inp.get("command", "")) if tool == "Bash" else tool)
+                        k = (kind or pdec.get("source") or "reject", what)
                         denials[k] = denials.get(k, 0) + 1
+                        if kind:  # an automatic guard said no; a person's own rejection is steering, not friction
+                            s["blocks"].setdefault(tid, (ts, f"denied {what}"))
                         continue
                     if str(pdec.get("source", "")).startswith("user"):
                         human_waits += 1
@@ -974,16 +1156,110 @@ def friction(files, since_ts):
                     dur = min(dur, limit)
                     tur = d.get("toolUseResult") if isinstance(d.get("toolUseResult"), dict) else {}
                     row = {
-                        "tool": tool, "dur": dur, "clamped": clamped, "ts": t0, "sid": sid,
+                        "tool": tool, "dur": dur, "clamped": clamped, "ts": t0, "sid": d.get("sessionId"),
                         "error": bool(b.get("is_error")),
                         "timeout": bool(tur.get("timedOutAfterMs")) or bool(tur.get("interrupted")),
                     }
                     if tool == "Bash":
                         cmd = inp.get("command", "")
-                        row["family"] = family(cmd)
+                        row["family"] = what
                         row["tags"] = tags_for(cmd)
+                        if row["error"]:
+                            s["fails"].setdefault(what, []).append(t0)
+                        m = TURBO_CACHED.search(text)
+                        if m and int(m.group(2)):
+                            caches.append(100 * int(m.group(1)) / int(m.group(2)))
                     rows.append(row)
-    return summarize_friction(rows, denials, human_waits, len(sessions))
+    sess.pop(None, None)
+    data = summarize_friction(rows, denials, human_waits, len(sess))
+    data["signals"] = signals(sess, rows, caches, data["tags"])
+    data["hooks"] = hook_costs(hooks)
+    return data
+
+
+def hook_costs(hooks):
+    out = []
+    for (name, script), h in hooks.items():
+        out.append({"hook": name, "script": script, "n": h["runs"], "total_s": round(sum(h["durs"]), 1),
+                    "p90_s": round(pct(h["durs"], .9) or 0, 1), "blocks": h["blocks"], "cancelled": h["cancelled"]})
+    out.sort(key=lambda o: (-o["total_s"], -o["blocks"]))
+    return out
+
+
+def signals(sess, rows, caches, tags):
+    """Andre's DX observability signals, adapted to what transcripts show. Thresholds live in SIGNALS."""
+    S = SIGNALS
+
+    def top(counter):
+        if not counter:
+            return ""
+        k, v = max(counter.items(), key=lambda x: x[1])
+        return f"{k} ({v})"
+
+    out = []
+    burst_n, burst_sessions, burst_causes = 0, 0, {}
+    retry_n, retry_sessions, retry_fams = 0, 0, {}
+    for s in sess.values():
+        blocks = list(s["blocks"].values())
+        b = bursts([t for t, _ in blocks], S["burst_blocks"], S["burst_window_s"])
+        if b:
+            burst_n += b
+            burst_sessions += 1
+            for _, cause in blocks:
+                burst_causes[cause] = burst_causes.get(cause, 0) + 1
+        hit = False
+        for fam, times in s["fails"].items():
+            r = bursts(times, S["retry_failures"], S["retry_window_s"])
+            if r:
+                retry_n += r
+                hit = True
+                retry_fams[fam] = retry_fams.get(fam, 0) + r
+        retry_sessions += hit
+    out.append({"signal": "friction burst", "count": burst_n, "sessions": burst_sessions,
+                "detail": top(burst_causes),
+                "rule": f"{S['burst_blocks']}+ hook blocks or automatic denials within {S['burst_window_s'] // 60} min"})
+    out.append({"signal": "retry loop", "count": retry_n, "sessions": retry_sessions, "detail": top(retry_fams),
+                "rule": f"one command family fails {S['retry_failures']}+ times within {S['retry_window_s'] // 60} min"})
+
+    slow = {}
+    slow_sessions = set()
+    for r in rows:
+        if r["tool"] == "Bash" and r["dur"] > S["slow_step_s"]:
+            for t in r["tags"]:
+                if t in INNER_TAGS:
+                    slow[t] = slow.get(t, 0) + 1
+                    slow_sessions.add(r["sid"])
+    out.append({"signal": "slow step", "count": sum(slow.values()), "sessions": len(slow_sessions),
+                "detail": ", ".join(f"{k} {v}" for k, v in sorted(slow.items(), key=lambda x: -x[1])),
+                "rule": f"a foreground {'/'.join(sorted(INNER_TAGS))} call over {S['slow_step_s']} s"})
+
+    cold = [c for c in caches if c < S["cold_cache_pct"]]
+    out.append({"signal": "cold cache", "count": len(cold), "sessions": None,
+                "detail": f"of {len(caches)} turbo runs" if caches else "no turbo output seen",
+                "rule": f"turbo cache hit rate under {S['cold_cache_pct']}%"})
+
+    poll = next((t for t in tags if t["tag"] == "polling"), None)
+    out.append({"signal": "polling", "count": poll["n"] if poll else 0,
+                "sessions": len({r["sid"] for r in rows if r["tool"] == "Bash" and "polling" in r["tags"]}),
+                "detail": f"{fmt_s(poll['total_s'])} waiting" if poll else "",
+                "rule": "calls that sleep, alone or in a loop: a readiness check would replace them"})
+
+    ctx = [s for s in sess.values() if s["auto_compactions"]]
+    out.append({"signal": "context limit", "count": sum(s["auto_compactions"] for s in ctx), "sessions": len(ctx),
+                "detail": "", "rule": "automatic compactions: the session ran out of context"})
+
+    long_ = [s for s in sess.values() if s["first"] is not None and s["last"] - s["first"] > S["marathon_s"]]
+    out.append({"signal": "marathon session", "count": len(long_), "sessions": len(long_), "detail": "",
+                "rule": f"first to last activity over {S['marathon_s'] // 3600} h: deep work, or stuck"})
+
+    misuse = [s for s in sess.values() if s["misuse"]]
+    out.append({"signal": "tool misuse", "count": sum(s["misuse"] for s in misuse), "sessions": len(misuse),
+                "detail": "", "rule": "calls refused for how they were made (unread file, wrong parameters)"})
+
+    smooth = [s for s in sess.values() if s["edits"] >= S["smooth_edits"] and not s["blocks"]]
+    out.append({"signal": "smooth session", "count": len(smooth), "sessions": len(smooth), "detail": "(the good one)",
+                "rule": f"{S['smooth_edits']}+ edits and no blocks: the guardrails stayed out of the way"})
+    return out
 
 
 def summarize_friction(rows, denials, human_waits, n_sessions):
@@ -1031,7 +1307,10 @@ def summarize_friction(rows, denials, human_waits, n_sessions):
         "denials": [{"kind": k[0], "what": k[1], "n": n} for k, n in sorted(denials.items(), key=lambda x: -x[1])],
         "method": ("wait = tool_result timestamp - tool_use timestamp; background calls and calls a person "
                    "approved are excluded; Bash waits are capped at the call's timeout; the auto-mode "
-                   "classifier's latency is included. Tags overlap: one call can carry several."),
+                   "classifier's latency is included. Tags overlap: one call can carry several. A compound "
+                   "command's family is its heaviest step (tests over gofmt), its tags are every step's. Hook cost "
+                   "comes from the hook records Claude Code writes (runs, durationMs, blocks); a block "
+                   "has no duration. Signals cover agent sessions only, not the engineer's own terminal."),
     }
 
 
@@ -1041,13 +1320,19 @@ def cmd_friction(args):
     since = time.time() - args.days * 86400
     data = friction(files, since)
     data.update({"repo": str(main_checkout(root)), "days": args.days, "transcripts": len(files), "scope": scope})
-    save_state(root, "friction.json", data)
     top = args.top
 
     def render(d):
         L = [f"friction: {d['repo']}, last {d['days']} days, {d['transcripts']} transcripts, {d['sessions']} sessions",
              f"timed calls: {d['calls_timed']}; foreground Bash wait: {fmt_s(d['bash_wait_s'])}; "
              f"excluded (a person approved them): {d['excluded_human_approved']}",
+             "", "signals:",
+             table([[x["signal"], x["count"], "-" if x["sessions"] is None else x["sessions"], x["detail"][:60]]
+                    for x in d["signals"]], ["signal", "count", "sessions", "top cause / detail"]),
+             "", "hooks (Claude Code):",
+             table([[h["hook"][:32], h["script"][:32], h["n"], fmt_s(h["total_s"]), fmt_s(h["p90_s"]), h["blocks"]]
+                    for h in d["hooks"][:top]], ["hook", "runs", "n", "total", "p90", "blocks"])
+             if d["hooks"] else "  none recorded",
              "", "by tool:",
              table([[t["tool"], t["n"], fmt_s(t["total_s"]), fmt_s(t["p50_s"]), fmt_s(t["p90_s"]), t["errors"]]
                     for t in d["tools"][:top]], ["tool", "calls", "total", "p50", "p90", "errors"]),
@@ -1062,207 +1347,461 @@ def cmd_friction(args):
                    ["family", "calls", "total", "p50", "p90", "fail", "retries", "timeouts"]),
              "", "denials:",
              table([[x["kind"], x["what"], x["n"]] for x in d["denials"][:top]], ["kind", "tool/family", "n"]),
+             "", "signal rules:"] + [f"  {x['signal']}: {x['rule']}" for x in d["signals"]] + [
              "", f"method: {d['method']}"]
         return "\n".join(L)
 
     emit(data, args.json, render)
 
 
-# ---------------------------------------------------------------- agents (effectiveness)
+# ---------------------------------------------------------------- tokens
 
-ERROR_CLASSES = [
-    ("tool misuse", re.compile(r"has not been read yet|modified since read|does not exist on \{|InputValidationError|"
-                               r"Input validation error|File does not exist|String to replace not found|old_string|"
-                               r"not unique|Invalid tool parameters|No such tool", re.I)),
-    ("hook blocked", re.compile(r"(PreToolUse|PostToolUse|UserPromptSubmit)\S* hook error|blocked by hook", re.I)),
-    ("browser tooling", re.compile(r"browser is already running|No page found|Execution context was destroyed|"
-                                   r"Emulating viewport|locator\.|browserBackend|strict mode violation", re.I)),
-    ("denied", re.compile(r"doesn't want to proceed|denied|not allowed|rejected", re.I)),
-    ("timeout", re.compile(r"timed? ?out|Timeout\w*Error|Timeout \d+ms", re.I)),
-    ("command failed", re.compile(r"^Exit code \d+|exit status|command not found", re.I)),
-]
-
-
-def error_class(text):
-    for name, rx in ERROR_CLASSES:
-        if rx.search(text or ""):
-            return name
-    return "other"
+# What a repo costs an agent in tokens. Nearly all of it is context re-read on every call (cache reads), so
+# the cost is context size x calls. Thresholds for the token signals:
+TOKEN_SIGNALS = {"heavy_output_tokens": 10000, "rereads": 3, "big_start_tokens": 40000,
+                 "repo_instructions_tokens": 4000, "long_session_calls": 300, "long_session_compactions": 2,
+                 "inline_scripts": 20, "coordination_pct": 50}
+CHARS_PER_TOKEN = 4
+FILE_READ_FAMILIES = {"sed", "cat", "head", "tail", "nl"}
+INLINE_FAMILIES = {"python3 (inline)", "python (inline)", "node (inline)", "write file (heredoc)", "bash -c",
+                   "sh -c", "zsh -c"}
+TOKEN_NEEDLES = ('"assistant"', '"user"', '"pr-link"', '"compact_boundary"', '"api-request-shape"')
 
 
-def result_text(block):
-    c = block.get("content")
-    if isinstance(c, str):
-        return c
-    if isinstance(c, list):
-        return " ".join(x.get("text", "") for x in c if isinstance(x, dict))
-    return ""
+def est_tokens(chars):
+    return chars / CHARS_PER_TOKEN
 
 
-def effectiveness(files, since_ts):
-    """Per-session outcomes, quality and steering signals from Claude Code transcripts."""
-    sessions = []
-    for path in files:
-        sub = "subagents" in Path(path).parts
-        s = {"subagent": sub, "first": None, "last": None, "prompts": 0, "tool_calls": 0, "errors": {},
-             "edits": 0, "edit_errors": 0, "commits": 0, "prs": set(), "interrupts": 0, "compactions": 0,
-             "auto_compactions": 0, "rejections": 0, "msg_ids": set(), "tok_in": 0, "tok_cache_read": 0,
-             "tok_out": 0, "cost_usd": None, "agents_spawned": 0}
-        pending = {}
-        try:
-            fh = open(path, "r", errors="replace")
-        except OSError:
-            continue
-        with fh:
-            for line in fh:
-                try:
-                    d = json.loads(line)
-                except ValueError:
-                    continue
-                ts = parse_ts(d.get("timestamp"))
-                if ts is not None and ts < since_ts:
-                    continue
-                if ts is not None:
-                    s["first"] = ts if s["first"] is None else min(s["first"], ts)
-                    s["last"] = ts if s["last"] is None else max(s["last"], ts)
-                t = d.get("type")
-                if t == "pr-link" and d.get("prUrl"):
-                    s["prs"].add(d["prUrl"])
-                elif t == "cost-state" and d.get("totalCostUSD") is not None:
-                    s["cost_usd"] = max(s["cost_usd"] or 0, float(d["totalCostUSD"]))
-                elif t == "system" and d.get("subtype") == "compact_boundary":
-                    s["compactions"] += 1
-                    if (d.get("compactMetadata") or {}).get("trigger") == "auto":
-                        s["auto_compactions"] += 1
-                msg = d.get("message") or {}
-                content = msg.get("content")
-                if t == "assistant":
-                    mid, usage = msg.get("id"), msg.get("usage")
-                    if isinstance(usage, dict) and mid and mid not in s["msg_ids"]:
-                        s["msg_ids"].add(mid)
-                        s["tok_in"] += (usage.get("input_tokens") or 0) + (usage.get("cache_creation_input_tokens") or 0)
-                        s["tok_cache_read"] += usage.get("cache_read_input_tokens") or 0
-                        s["tok_out"] += usage.get("output_tokens") or 0
-                    for b in content if isinstance(content, list) else []:
-                        if b.get("type") == "tool_use":
-                            pending[b.get("id")] = (b.get("name"), b.get("input") or {})
-                elif t == "user":
-                    if isinstance(content, str):
-                        if not d.get("isMeta") and not d.get("isCompactSummary") and not content.startswith("<"):
-                            s["prompts"] += 1
+def read_path(tool, inp, root):
+    """The repo file a call reads, relative to the repo, or None. Paths outside the repo are never shown."""
+    path = None
+    if tool == "Read":
+        path = inp.get("file_path")
+    elif tool == "Bash":
+        cmd = inp.get("command", "")
+        cd = re.match(r"^\s*cd\s+(\"[^\"]*\"|'[^']*'|\S+)\s*(?:&&|;)", cmd)
+        base = cd.group(1).strip("\"'") if cd else None
+        for step in steps(strip_prefix(cmd)):
+            if family(step) not in FILE_READ_FAMILIES:
+                continue
+            try:
+                toks = shlex.split(step.split("|")[0])
+            except ValueError:
+                return None
+            if "-i" in toks or any(t.startswith("-i") for t in toks[1:2]):
+                return None  # sed -i edits; it doesn't read into the context
+            cands = [t for t in toks[1:] if not t.startswith("-") and ("/" in t or "." in t) and "," not in t
+                     and not re.fullmatch(r"\d*p|\d+,\d+p|[\d,$]+p?", t)]
+            path = cands[-1] if cands else None
+            break
+        if path and base and not os.path.isabs(path):
+            path = os.path.join(base, path)
+    if not path:
+        return None
+    try:
+        rel = os.path.relpath(path if os.path.isabs(path) else os.path.join(str(root), path), str(root))
+    except ValueError:
+        return None
+    if rel.startswith(".."):
+        return None
+    rel = re.sub(r"^\.claude/worktrees/[^/]+/", "", rel)  # the same file in a worktree is the same file
+    # A relative path may have been relative to another directory (a scratchpad): keep only repo files.
+    return rel if os.path.isabs(path) or (Path(root) / rel).exists() else None
+
+
+def read_calls(path, root):
+    """One transcript as a list of API calls: (ctx, added, meta). `added` is what entered the context since the
+    previous call, by (group, detail) in tokens: the previous call's output (exact, from usage, split across its
+    blocks by size), tool results, prompts and injected text (characters / 4). The harness's own additions are
+    what's left of the measured growth, filled in by attribute()."""
+    calls, cur, uses, prs, shape, edits = [], Counter(), {}, set(), None, 0
+    msg = None  # the open assistant message: id, ctx, out, thinking, blocks
+    reset = False
+
+    def close():
+        nonlocal msg
+        if not msg:
+            return
+        added = Counter()
+        visible = max(0, msg["out"] - msg["thinking"])
+        if msg["thinking"]:
+            added[("agent output", "thinking")] += msg["thinking"]
+        total_chars = sum(c for _, c in msg["blocks"]) or 1
+        for key, chars in msg["blocks"]:
+            added[("agent output", key)] += visible * chars / total_chars
+        msg["carry"] = added
+
+    try:
+        f = open(path, "r", errors="replace")
+    except OSError:
+        return [], prs, shape, edits
+    with f:
+        for line in f:
+            if not any(n in line for n in TOKEN_NEEDLES):
+                continue
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            t = r.get("type")
+            if t == "pr-link":
+                if r.get("prNumber"):
+                    prs.add((r.get("prRepository") or "", r["prNumber"]))
+                continue
+            if t == "api-request-shape":
+                shape = (r.get("timestamp") or "", r.get("shape") or {})
+                continue
+            if t == "system":
+                if r.get("subtype") == "compact_boundary":
+                    reset = True
+                continue
+            m = r.get("message")
+            if not isinstance(m, dict):
+                continue
+            content = m.get("content")
+            if t == "assistant":
+                u = m.get("usage") or {}
+                mid = m.get("id")
+                if mid and (not msg or msg["id"] != mid) and u:
+                    close()
+                    g = lambda k: u.get(k) or 0
+                    ctx = g("input_tokens") + g("cache_read_input_tokens") + g("cache_creation_input_tokens")
+                    carry = msg["carry"] if msg else Counter()
+                    added = carry + cur
+                    calls.append({"ctx": ctx, "added": added, "reset": reset or not calls, "ts": r.get("timestamp"),
+                                  "out": g("output_tokens")})
+                    cur, reset = Counter(), False
+                    msg = {"id": mid, "out": g("output_tokens"),
+                           "thinking": (u.get("output_tokens_details") or {}).get("thinking_tokens") or 0,
+                           "blocks": []}
+                elif msg and msg["id"] == mid and u:
+                    msg["out"] = max(msg["out"], u.get("output_tokens") or 0)
+                    calls[-1]["out"] = msg["out"]
+                for c in content if isinstance(content, list) else []:
+                    if not isinstance(c, dict) or not msg:
                         continue
-                    for b in content if isinstance(content, list) else []:
-                        if b.get("type") == "text" and "Request interrupted" in b.get("text", ""):
-                            s["interrupts"] += 1
-                        if b.get("type") != "tool_result" or b.get("tool_use_id") not in pending:
-                            continue
-                        tool, inp = pending.pop(b["tool_use_id"])
-                        s["tool_calls"] += 1
-                        if tool == "Agent":
-                            s["agents_spawned"] += 1
-                        if tool in ("Edit", "MultiEdit", "Write", "NotebookEdit"):
-                            s["edits"] += 1
-                        if b.get("is_error"):
-                            text = result_text(b)
-                            cls = error_class(text)
-                            s["errors"][cls] = s["errors"].get(cls, 0) + 1
-                            if tool in ("Edit", "MultiEdit", "Write", "NotebookEdit"):
-                                s["edit_errors"] += 1
-                            if cls == "denied" and ("doesn't want to proceed" in text or "rejected" in text):
-                                s["rejections"] += 1
-                        elif tool == "Bash" and TAGS[0][1].search(inp.get("command", "")):
-                            s["commits"] += 1
-        if s["first"] is None:
+                    if c.get("type") == "text":
+                        msg["blocks"].append(("text", len(c.get("text", ""))))
+                    elif c.get("type") == "tool_use":
+                        name, inp = c.get("name", "?"), c.get("input") or {}
+                        edits += name in EDIT_TOOLS
+                        key = f"Bash: {family(inp.get('command', ''))}" if name == "Bash" else name
+                        msg["blocks"].append((key, len(json.dumps(inp))))
+                        uses[c.get("id")] = (key, read_path(name, inp, root))
+            elif t == "user":
+                kind = "skills and injected text" if r.get("isMeta") else "your prompts"
+                if isinstance(content, str):
+                    cur[(kind, "")] += est_tokens(len(content))
+                    continue
+                for c in content if isinstance(content, list) else []:
+                    if not isinstance(c, dict):
+                        continue
+                    if c.get("type") == "tool_result":
+                        key, rp = uses.get(c.get("tool_use_id"), ("?", None))
+                        n = est_tokens(len(result_text(c)))
+                        cur[("file reads", rp) if rp else ("tool output", key)] += n
+                        if calls:
+                            calls[-1].setdefault("results", []).append((key, rp, n))
+                    elif c.get("type") == "text":
+                        cur[(kind, "")] += est_tokens(len(c.get("text", "")))
+    return calls, prs, shape, edits
+
+
+def attribute(calls):
+    """Carried tokens by (group, detail): each addition x the calls that re-read it before the next reset.
+
+    A call's growth over the previous one is exact (from usage). Known additions are scaled down if they
+    exceed it, and the rest is the harness's own (reminders, attachments). A reset (compaction, clear, or a
+    drop in context) starts a new base: up to the session's first context counts as the starting context, the
+    rest as the compaction summary. By construction the carried total equals the sum of every call's context."""
+    parts, floor, prev = [], None, None
+    for c in calls:
+        ctx = c["ctx"]
+        if c["reset"] or prev is None or ctx < prev:
+            floor = ctx if floor is None else floor
+            p = Counter({("starting context", ""): min(ctx, floor)})
+            if ctx > floor:
+                p[("compaction summary", "")] = ctx - floor
+            parts.append((p, True))
+        else:
+            d = ctx - prev
+            known = Counter({k: v for k, v in c["added"].items() if v > 0})
+            s = sum(known.values())
+            if s > d:
+                known = Counter({k: v * d / s for k, v in known.items()})
+                s = d
+            if d - s > 0:
+                known[("harness-injected", "")] += d - s
+            parts.append((known, False))
+        prev = ctx
+    carried, later = Counter(), 0
+    for p, is_reset in reversed(parts):
+        later += 1
+        for k, v in p.items():
+            carried[k] += v * later
+        if is_reset:
+            later = 0
+    return carried
+
+
+def instruction_files(root):
+    """Instruction files Claude Code loads, with estimated tokens: the repo's (shared) and the engineer's."""
+    root = Path(root)
+    out, seen = [], set()
+
+    def add(path, scope, note=""):
+        path = Path(path)
+        if not path.is_file() or path.resolve() in seen:
+            return
+        seen.add(path.resolve())
+        text = path.read_text(errors="replace")
+        if scope == REPO and path.name in ("CLAUDE.md", "AGENTS.md", "CLAUDE.local.md"):
+            for imp in re.findall(r"^@(\S+)", text, re.M):
+                add(path.parent / imp, scope, f"imported by {path.name}")
+        cond = text.startswith("---") and re.search(r"^paths:", text.split("\n---", 1)[0], re.M)
+        out.append({"file": str(path).replace(str(HOME), "~"), "scope": scope, "tokens": round(est_tokens(len(text))),
+                    "note": "loads only for matching paths" if cond else note})
+
+    add(root / "CLAUDE.md", REPO)
+    add(root / "AGENTS.md", REPO)
+    add(root / "CLAUDE.local.md", ENGINEER)
+    for f in sorted((root / ".claude" / "rules").glob("*.md")):
+        add(f, REPO)
+    add(CLAUDE_DIR / "CLAUDE.md", ENGINEER)
+    for f in sorted((CLAUDE_DIR / "rules").glob("*.md")):
+        add(f, ENGINEER)
+    return out
+
+
+def origin_slug(root):
+    """owner/name of the repo's GitHub origin, or None."""
+    rc, out, _ = run(["git", "remote", "get-url", "origin"], cwd=str(root))
+    m = re.search(r"github\.com[:/]([\w.-]+/[\w.-]+?)(?:\.git)?$", out.strip()) if rc == 0 else None
+    return m.group(1) if m else None
+
+
+def tokens_report(files, root, top=10):
+    slug = origin_slug(root)
+    sessions = {}  # parent session id -> totals
+    carried = Counter()
+    firsts, heavy, rereads, inline = [], Counter(), Counter(), Counter()
+    shape = None
+    for path in files:
+        path = Path(path)
+        sub = path.parent.name == "subagents"
+        sid = path.parent.parent.name if sub else path.stem
+        calls, prs, sh, edits = read_calls(path, root)
+        if sh and (shape is None or sh[0] > shape[0]):
+            shape = sh
+        if not calls:
             continue
-        s["pr_urls"] = sorted(s.pop("prs"))
-        s["prs"] = len(s["pr_urls"])
-        del s["msg_ids"]
-        sessions.append(s)
-    return summarize_effectiveness(sessions)
+        s = sessions.setdefault(sid, {"ctx": 0, "out": 0, "calls": 0, "sub_ctx": 0, "compactions": 0, "prs": set(),
+                                      "first": None, "agents": 0, "edits": 0, "sub_edits": 0})
+        ctx_total = sum(c["ctx"] for c in calls)
+        s["ctx"] += ctx_total
+        s["out"] += sum(c["out"] for c in calls)
+        s["calls"] += len(calls)
+        s["prs"] |= prs
+        if sub:
+            s["sub_ctx"] += ctx_total
+            s["agents"] += 1
+            s["sub_edits"] += edits
+        else:
+            s["edits"] += edits
+            s["first"] = calls[0]["ctx"]
+            firsts.append(calls[0]["ctx"])
+            s["compactions"] += sum(1 for c in calls[1:] if c["reset"])
+        carried += attribute(calls)
+        reads = Counter()
+        for c in calls:
+            for key, rp, n in c.get("results", []):
+                if n > TOKEN_SIGNALS["heavy_output_tokens"]:
+                    heavy[key] += 1
+                if rp:
+                    reads[rp] += 1
+            for (group, key), v in c["added"].items():
+                if group == "agent output" and key.startswith("Bash: ") and key[6:] in INLINE_FAMILIES:
+                    inline["n"] += 1
+                    inline["tokens"] += v
+        for rp, n in reads.items():
+            if n >= TOKEN_SIGNALS["rereads"]:
+                rereads[rp] += 1
 
+    total = sum(carried.values()) or 1
+    groups = Counter()
+    for (g, _), v in carried.items():
+        groups[g] += v
+    breakdown = {}
+    for g in ("tool output", "file reads", "agent output"):
+        rows = [(k, v) for (gg, k), v in carried.items() if gg == g]
+        rows.sort(key=lambda x: -x[1])
+        breakdown[g] = [{"source": k, "tokens": round(v), "pct": round(100 * v / total, 1)} for k, v in rows[:top]]
 
-def summarize_effectiveness(sessions):
-    main = [s for s in sessions if not s["subagent"]]
-    subs = [s for s in sessions if s["subagent"]]
-    allx = sessions
+    feats = []
+    for sid, s in sessions.items():
+        n = max(1, len(s["prs"]))
+        # A coordinator's agents did the work (made more of the edits than it did): it briefed, reviewed and
+        # integrated. A session that did the work itself, with agents only exploring or reviewing, is solo.
+        coord = s["agents"] > 0 and s["sub_edits"] > s["edits"]
+        # PRs in other repos count too (the session did that work), but are shown apart from this repo's.
+        elsewhere = sum(1 for repo, _ in s["prs"] if slug and repo and repo != slug)
+        feats.append({"coordinator": coord, "edits": s["edits"], "agent_edits": s["sub_edits"], "prs_elsewhere": elsewhere,"session": sid[:8], "prs": sorted(f"#{num}" for _, num in s["prs"]), "ctx": s["ctx"],
+                      "ctx_per_feature": s["ctx"] / n, "out_per_feature": s["out"] / n, "calls": s["calls"],
+                      # With agents, the main session coordinates: it briefs, reviews and integrates their work.
+                      "coord_per_feature": (s["ctx"] - s["sub_ctx"]) / n if coord else None,
+                      "agents_per_feature": s["sub_ctx"] / n if coord else None,
+                      "coord_pct": round(100 * (s["ctx"] - s["sub_ctx"]) / max(1, s["ctx"])) if coord else None,
+                      "calls_per_feature": s["calls"] / n, "avg_ctx": s["ctx"] / max(1, s["calls"]),
+                      "sub_pct": round(100 * s["sub_ctx"] / max(1, s["ctx"])), "agents": s["agents"],
+                      "compactions": s["compactions"], "first": s["first"]})
+    with_pr = [f for f in feats if f["prs"]]
+    without = [f for f in feats if not f["prs"]]
 
-    def tot(key, rows=allx):
-        return sum(r[key] for r in rows)
+    def dist(xs):
+        xs = sorted(xs)
+        return {"median": statistics.median(xs), "p90": pct(xs, 0.9)} if xs else None
 
-    errors = {}
-    for r in allx:
-        for k, v in r["errors"].items():
-            errors[k] = errors.get(k, 0) + v
-    calls = tot("tool_calls")
-    prs = len({u for r in main for u in r["pr_urls"]})
-    commits = tot("commits")
-    durations = [r["last"] - r["first"] for r in main]
-    costed = [r for r in main if r["cost_usd"] is not None]
-    tok_in, tok_out, tok_cr = tot("tok_in"), tot("tok_out"), tot("tok_cache_read")
-    return {
-        "sessions": len(main), "subagent_runs": len(subs),
-        "prompts": tot("prompts", main),
-        "session_span_p50_s": pct(durations, .5), "session_span_p90_s": pct(durations, .9),
-        "output": {"commits": commits, "prs": prs,
-                   "sessions_with_pr": sum(1 for r in main if r["prs"]),
-                   "sessions_with_commit": sum(1 for r in main if r["commits"])},
-        "quality": {"tool_calls": calls, "tool_errors": sum(errors.values()),
-                    "tool_error_pct": round(100 * sum(errors.values()) / calls, 1) if calls else None,
-                    "errors_by_class": dict(sorted(errors.items(), key=lambda x: -x[1])),
-                    "edits": tot("edits"), "edit_errors": tot("edit_errors"),
-                    "edit_error_pct": round(100 * tot("edit_errors") / tot("edits"), 1) if tot("edits") else None},
-        "steering": {"interrupts": tot("interrupts", main), "rejections": tot("rejections"),
-                     "sessions_interrupted": sum(1 for r in main if r["interrupts"]),
-                     "compactions": tot("compactions"), "auto_compactions": tot("auto_compactions"),
-                     "sessions_compacted": sum(1 for r in main if r["compactions"]),
-                     "agents_spawned": tot("agents_spawned")},
-        "tokens": {"input_incl_cache_writes": tok_in, "cache_reads": tok_cr, "output": tok_out,
-                   "per_pr_input": round(tok_in / prs) if prs else None,
-                   "per_pr_output": round(tok_out / prs) if prs else None},
-        "cost": {"sessions_with_cost": len(costed), "usd_total_where_known": round(sum(r["cost_usd"] for r in costed), 2),
-                 "per_pr_usd": round(sum(r["cost_usd"] for r in costed) / prs, 2) if prs and costed else None},
-        "method": ("main sessions and subagent runs from Claude Code transcripts of this repo and its worktrees; "
-                   "PRs = distinct PR links sessions recorded (linked, not necessarily opened, there); commits = git commit calls that returned without "
-                   "error; tool misuse = calls the harness refused for how they were made (unread file, wrong "
-                   "parameters); interrupts = the person stopped a reply; tokens are de-duplicated per message; "
-                   "cost is the API-list-price figure Claude Code records (cumulative per session), not what a "
-                   "subscription bills, and only where the transcript recorded it."),
+    per_feature = {
+        "features": sum(len(f["prs"]) for f in with_pr), "sessions": len(with_pr),
+        "elsewhere": sum(f["prs_elsewhere"] for f in with_pr),
+        "ctx": dist([f["ctx_per_feature"] for f in with_pr]), "out": dist([f["out_per_feature"] for f in with_pr]),
+        "calls": dist([f["calls_per_feature"] for f in with_pr]),
+        "avg_ctx": dist([f["avg_ctx"] for f in with_pr]),
+        "sub_pct": dist([f["sub_pct"] for f in with_pr]),
+        "coord": dist([f["coord_per_feature"] for f in with_pr if f["coordinator"]]),
+        "agents": dist([f["agents_per_feature"] for f in with_pr if f["coordinator"]]),
+        "orchestrated": sum(1 for f in with_pr if f["coordinator"]),
+        "no_pr_sessions": len(without), "no_pr_ctx": dist([f["ctx"] for f in without]),
     }
 
+    start = {"first_call": dist(firsts), "system_chars": None, "tools": [], "instructions": instruction_files(root)}
+    if shape:
+        sh = shape[1]
+        start["system_chars"] = sum(len(b.get("text", "")) if isinstance(b, dict) else len(str(b))
+                                    for b in sh.get("system") or [])
+        tools = [{"tool": t.get("name", "?"), "tokens": round(est_tokens(len(json.dumps(t)))),
+                  "scope": ENGINEER if str(t.get("name", "")).startswith("mcp__") else "harness"}
+                 for t in sh.get("tools") or [] if isinstance(t, dict)]
+        tools.sort(key=lambda x: -x["tokens"])
+        start["tools"] = tools
+        start["tools_tokens"] = sum(t["tokens"] for t in tools)
 
-def cmd_agents(args):
+    sigs = []
+
+    def sig(name, count, sessions_n, detail):
+        sigs.append({"signal": name, "count": count, "sessions": sessions_n, "detail": detail})
+
+    if heavy:
+        k, n = heavy.most_common(1)[0]
+        sig("heavy output", sum(heavy.values()), None,
+            f"results over {TOKEN_SIGNALS['heavy_output_tokens'] // 1000}k tokens; top: {k} ({n})")
+    if rereads:
+        k, n = rereads.most_common(1)[0]
+        sig("re-reads", sum(rereads.values()), None,
+            f"a file read {TOKEN_SIGNALS['rereads']}+ times in a session; top: {k} ({n} sessions)")
+    big = [f for f in feats if f["first"] and f["first"] > TOKEN_SIGNALS["big_start_tokens"]]
+    if big:
+        sig("big start", len(big), len(big), f"first-call context over {TOKEN_SIGNALS['big_start_tokens'] // 1000}k; "
+            f"median {fmt_tokens(pct([f['first'] for f in big], 0.5))}")
+    repo_instr = sum(i["tokens"] for i in start["instructions"] if i["scope"] == REPO and not i["note"].startswith("loads only"))
+    if repo_instr > TOKEN_SIGNALS["repo_instructions_tokens"]:
+        sig("long instructions", 1, None, f"the repo's instruction files load {fmt_tokens(repo_instr)} every call")
+    # A session that runs agents is a coordinator: its length isn't one feature's, so it gets its own signal.
+    long_s = [f for f in with_pr if not f["coordinator"] and (f["calls_per_feature"] > TOKEN_SIGNALS["long_session_calls"]
+              or f["compactions"] >= TOKEN_SIGNALS["long_session_compactions"])]
+    if long_s:
+        sig("long session", len(long_s), len(long_s),
+            f"one feature took over {TOKEN_SIGNALS['long_session_calls']} calls or "
+            f"{TOKEN_SIGNALS['long_session_compactions']}+ compactions in a session that did the work itself")
+    heavy_c = [f for f in with_pr if f["coordinator"] and f["coord_pct"] > TOKEN_SIGNALS["coordination_pct"]]
+    if heavy_c:
+        top_c = max(heavy_c, key=lambda f: f["ctx"])
+        sig("heavy coordination", len(heavy_c), len(heavy_c),
+            f"coordinating cost more than the agents' work; top: {top_c['session']}, {top_c['coord_pct']}% of "
+            f"{fmt_tokens(top_c['ctx'])} for {len(top_c['prs'])} PRs, {top_c['compactions']} compactions")
+    if inline["n"] >= TOKEN_SIGNALS["inline_scripts"]:
+        sig("inline scripts", int(inline["n"]), None,
+            f"{fmt_tokens(inline['tokens'])} tokens of scripts written inline; a committed script is cheaper")
+
+    return {"context_tokens": round(total), "groups": [{"source": g, "tokens": round(v), "pct": round(100 * v / total, 1)}
+                                                        for g, v in groups.most_common()],
+            "breakdown": breakdown, "per_feature": per_feature,
+            "features": sorted(with_pr, key=lambda f: -f["ctx"])[:top], "start": start, "signals": sigs,
+            "sessions": len(sessions)}
+
+
+def fmt_tokens(v):
+    if v is None:
+        return "-"
+    for unit, div in (("B", 1e9), ("M", 1e6), ("k", 1e3)):
+        if abs(v) >= div:
+            return f"{v / div:.1f}{unit}"
+    return f"{v:.0f}"
+
+
+def cmd_tokens(args):
     root = resolve_root(args.repo)
     files, scope = transcript_files(root, args.days)
-    data = effectiveness(files, time.time() - args.days * 86400)
-    data.update({"repo": str(main_checkout(root)), "days": args.days, "transcripts": len(files)})
-    save_state(root, "agents.json", data)
+    data = tokens_report(files, root, args.top)
+    data.update({"repo": str(main_checkout(root)), "days": args.days, "transcripts": len(files),
+                 "method": ("context tokens = input + cache read + cache write of every call. Each call's growth "
+                            "over the previous call is exact; it is split into the previous call's output (from "
+                            "usage), tool results, prompts and injected text (characters / 4), and the rest is "
+                            "the harness's. Carried = what was added x the calls that re-read it before the next "
+                            "compaction. Paths outside the repo are never shown, and no prompt or output text is "
+                            "read into the report.")})
+    top = args.top
 
     def render(d):
-        o, q, st, tk = d["output"], d["quality"], d["steering"], d["tokens"]
-        n = d["sessions"] or 1
-        M = 1_000_000
-        L = [f"agent effectiveness: {d['repo']}, last {d['days']} days: {d['sessions']} sessions, "
-             f"{d['subagent_runs']} subagent runs, {d['prompts']} prompts",
-             f"  session span (first to last activity): p50 {fmt_s(d['session_span_p50_s'])}, p90 {fmt_s(d['session_span_p90_s'])}",
-             "output:",
-             f"  PRs linked: {o['prs']} from {o['sessions_with_pr']} sessions ({100 * o['sessions_with_pr'] / n:.0f}%); "
-             f"commits: {o['commits']} from {o['sessions_with_commit']} sessions",
-             "quality:",
-             f"  tool calls: {q['tool_calls']}, errors: {q['tool_errors']} ({q['tool_error_pct']}%): "
-             + ", ".join(f"{k} {v}" for k, v in q["errors_by_class"].items()),
-             f"  edits: {q['edits']}, failed: {q['edit_errors']} ({q['edit_error_pct']}%)",
-             "steering and context:",
-             f"  interrupts: {st['interrupts']} in {st['sessions_interrupted']} sessions; rejected tool calls or plans: {st['rejections']}",
-             f"  compactions: {st['compactions']} ({st['auto_compactions']} automatic) in {st['sessions_compacted']} sessions; "
-             f"subagents spawned: {st['agents_spawned']}",
-             "tokens:",
-             f"  input {tk['input_incl_cache_writes'] / M:.1f}M (incl. cache writes), cache reads {tk['cache_reads'] / M:.1f}M, "
-             f"output {tk['output'] / M:.2f}M"
-             + (f"; per PR: {tk['per_pr_input'] / M:.2f}M in, {tk['per_pr_output'] / 1000:.0f}k out" if tk["per_pr_input"] else ""),
-             f"  recorded cost (API list price): ${d['cost']['usd_total_where_known']} across "
-             f"{d['cost']['sessions_with_cost']} sessions that recorded it"
-             + (f"; ${d['cost']['per_pr_usd']} per linked PR" if d["cost"]["per_pr_usd"] else ""),
-             f"method: {d['method']}"]
+        pf = d["per_feature"]
+        dm = lambda x, k="median": fmt_tokens(x[k]) if x else "-"
+        L = [f"tokens: {d['repo']}, last {d['days']} days, {d['transcripts']} transcripts, {d['sessions']} sessions; "
+             f"{fmt_tokens(d['context_tokens'])} context tokens",
+             "", f"per feature ({pf['features']} PRs from {pf['sessions']} sessions"
+                 + (f", {pf['elsewhere']} of them in other repos" if pf["elsewhere"] else "")
+                 + "; a feature = a PR a session opened):",
+             table([["context tokens", dm(pf["ctx"]), dm(pf["ctx"], "p90")],
+                    ["output tokens", dm(pf["out"]), dm(pf["out"], "p90")],
+                    ["calls", dm(pf["calls"]), dm(pf["calls"], "p90")],
+                    ["context per call", dm(pf["avg_ctx"]), dm(pf["avg_ctx"], "p90")],
+                    ["subagents' share", f"{pf['sub_pct']['median']:.0f}%" if pf["sub_pct"] else "-",
+                     f"{pf['sub_pct']['p90']:.0f}%" if pf["sub_pct"] else "-"]]
+                   + ([[f"  coordinating ({pf['orchestrated']} sessions whose agents did the work)", dm(pf["coord"]),
+                        dm(pf["coord"], "p90")],
+                       ["  agents' work", dm(pf["agents"]), dm(pf["agents"], "p90")]] if pf["orchestrated"] else []),
+                   ["", "median", "p90"]),
+             f"sessions without a PR: {pf['no_pr_sessions']} (median {dm(pf['no_pr_ctx'])} context tokens)",
+             "", "signals:",
+             table([[x["signal"], x["count"], "-" if x["sessions"] is None else x["sessions"], x["detail"][:100]]
+                    for x in d["signals"]], ["signal", "count", "sessions", "detail"]) if d["signals"] else "  none",
+             "", "where the context goes (carried = added x calls that re-read it):",
+             table([[g["source"], fmt_tokens(g["tokens"]), f"{g['pct']}%"] for g in d["groups"]],
+                   ["source", "carried", "share"])]
+        for g in ("tool output", "file reads", "agent output"):
+            if d["breakdown"][g]:
+                L += ["", f"{g}:", table([[r["source"] or "?", fmt_tokens(r["tokens"]), f"{r['pct']}%"]
+                                          for r in d["breakdown"][g]], ["source", "carried", "share"])]
+        st = d["start"]
+        L += ["", f"starting context: first call median {dm(st['first_call'])}"
+                  + (f", tools {fmt_tokens(st.get('tools_tokens'))}" if st["tools"] else "")
+                  + (f", system {fmt_tokens(est_tokens(st['system_chars']))}" if st["system_chars"] else "")]
+        if st["tools"]:
+            L.append(table([[t["tool"][:40], fmt_tokens(t["tokens"]), f"[{t['scope']}]"] for t in st["tools"][:5]],
+                           ["largest tools", "tokens", "scope"]))
+        if st["instructions"]:
+            L.append(table([[i["file"][-60:], fmt_tokens(i["tokens"]), f"[{i['scope']}]", i["note"]]
+                            for i in st["instructions"]], ["instruction file", "tokens", "scope", ""]))
+        if d["features"]:
+            L += ["", "largest features:",
+                  table([[f["session"], f"{len(f['prs'])}" + (f" ({f['prs_elsewhere']} elsewhere)" if f["prs_elsewhere"] else ""),
+                          fmt_tokens(f["ctx"]), f["calls"], fmt_tokens(f["avg_ctx"]),
+                          f["compactions"], f"{f['agents']} ({f['agent_edits']} edits)", f["edits"],
+                          f"coordinator, {f['coord_pct']}%" if f["coordinator"] else "did the work"]
+                         for f in d["features"][:top]],
+                        ["session", "PRs", "context", "calls", "per call", "compactions", "agents", "own edits",
+                         "role"])]
+        L += ["", "signal rules: " + ", ".join(f"{k}={v}" for k, v in TOKEN_SIGNALS.items()),
+              f"method: {d['method']}"]
         return "\n".join(L)
 
     emit(data, args.json, render)
@@ -1293,19 +1832,21 @@ def read_ledger(root):
 
 
 def run_bench(command, cwd, runs, warmup, prepare=None):
-    times, codes, tail = [], [], ""
+    """Time each run, and count its output: what a command prints is what an agent reads into its context."""
+    times, codes, out_bytes, tail = [], [], [], ""
     for i in range(warmup + runs):
         if prepare:
             subprocess.run(prepare, shell=True, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         t0 = time.perf_counter()
-        p = subprocess.run(command, shell=True, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        p = subprocess.run(command, shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         dt = time.perf_counter() - t0
         if i >= warmup:
             times.append(dt)
             codes.append(p.returncode)
+            out_bytes.append(len(p.stdout or b"") + len(p.stderr or b""))
             if p.returncode != 0:
-                tail = "\n".join((p.stderr or "").strip().splitlines()[-5:])
-    return times, codes, tail
+                tail = "\n".join((p.stderr or b"").decode(errors="replace").strip().splitlines()[-5:])
+    return times, codes, out_bytes, tail
 
 
 def compare(records, name):
@@ -1348,6 +1889,9 @@ def cmd_bench(args):
             L = [f"{c['name']}: baseline {fmt_s(b['median_s'])} (p90 {fmt_s(b['p90_s'])}, {b['sha']}, {b['at'][:16]})",
                  f"{' ' * len(c['name'])}  latest   {fmt_s(l['median_s'])} (p90 {fmt_s(l['p90_s'])}, {l['sha']}, {l['at'][:16]})",
                  "delta: " + ("-" if c["delta_pct"] is None else f"{c['delta_pct']:+.1f}% median")]
+            if b.get("out_bytes") is not None and l.get("out_bytes") is not None:
+                L.append(f"output: ≈ {fmt_tokens(est_tokens(b['out_bytes']))} → {fmt_tokens(est_tokens(l['out_bytes']))} "
+                         "tokens for an agent that reads it")
             if b.get("host") != l.get("host"):
                 L.append("warning: different machines; the delta isn't comparable")
             if b.get("command") != l.get("command"):
@@ -1361,8 +1905,8 @@ def cmd_bench(args):
     if not command.strip():
         sys.exit("bench: give the command after --")
     cwd = str(Path(args.cwd).resolve()) if args.cwd else str(root)
-    times, codes, tail = run_bench(command, cwd, args.runs, args.warmup, args.prepare)
-    sha, dirty = git_state(root)
+    times, codes, out_bytes, tail = run_bench(command, cwd, args.runs, args.warmup, args.prepare)
+    sha, dirty = git_state(cwd)  # the code that ran: a worktree passed as --cwd, not --repo's checkout
     rec = {
         "name": args.name, "command": command, "prepare": args.prepare, "cwd": cwd, "sha": sha, "dirty": dirty,
         "host": socket.gethostname(), "os": f"{platform.system()} {platform.release()} {platform.machine()}",
@@ -1370,6 +1914,7 @@ def cmd_bench(args):
         "runs_s": [round(t, 3) for t in times], "exit_codes": codes,
         "median_s": round(statistics.median(times), 3), "p90_s": round(pct(times, .9), 3),
         "min_s": round(min(times), 3), "max_s": round(max(times), 3),
+        "out_bytes": int(statistics.median(out_bytes)),
         "baseline": bool(args.baseline),
     }
     if not args.dry_run:
@@ -1382,7 +1927,8 @@ def cmd_bench(args):
         r = d["record"]
         L = [f"{r['name']}: median {fmt_s(r['median_s'])}, p90 {fmt_s(r['p90_s'])}, min {fmt_s(r['min_s'])}, "
              f"max {fmt_s(r['max_s'])} over {len(r['runs_s'])} runs (+{r['warmup']} warm-up) at {r['sha']}"
-             + (" (dirty tree)" if r["dirty"] else "")]
+             + (" (dirty tree)" if r["dirty"] else ""),
+             f"output: {r['out_bytes']:,} bytes ≈ {fmt_tokens(est_tokens(r['out_bytes']))} tokens for an agent that reads it"]
         if any(r["exit_codes"]):
             L.append(f"exit codes: {r['exit_codes']} — a failing command's timing isn't a valid baseline")
             if d["stderr_tail"]:
@@ -1391,13 +1937,16 @@ def cmd_bench(args):
         if cc and cc["delta_pct"] is not None:
             L.append(f"vs baseline ({cc['baseline']['at'][:10]}, {cc['baseline']['sha']}): "
                      f"{fmt_s(cc['baseline']['median_s'])} → {fmt_s(r['median_s'])} ({cc['delta_pct']:+.1f}%)")
+        if cc and cc["baseline"] is not cc["latest"] and cc["baseline"].get("out_bytes") is not None:
+            L.append(f"output vs baseline: ≈ {fmt_tokens(est_tokens(cc['baseline']['out_bytes']))} → "
+                     f"{fmt_tokens(est_tokens(r['out_bytes']))} tokens")
         L.append(f"ledger: {bench_ledger(root)}" if not args.dry_run else "dry run: not recorded")
         return "\n".join(L)
 
     emit(data, args.json, render)
 
 
-# ---------------------------------------------------------------- ci / pr
+# ---------------------------------------------------------------- ci
 
 def gh_json(argv, timeout=60):
     rc, out, err = run(["gh"] + argv, timeout=timeout)
@@ -1470,7 +2019,6 @@ def cmd_ci(args):
                       "parallel count once; run-level queue time isn't in gh's data); durations over 6 h are "
                       "updatedAt artifacts and are excluded (column 'excl'); rerun = attempt > 1 "
                       "(gh lists the latest attempt)"}
-    save_state(root, "ci.json", data)
 
     def render(d):
         L = [f"CI: {d['repo']}, last {d['days']} days, {d['runs_fetched']} runs"
@@ -1481,135 +2029,6 @@ def cmd_ci(args):
                    ["workflow", "runs", "p50", "p90", "total", "fail", "rerun", "excl"]),
              f"method: {d['method']}"]
         return "\n".join(L)
-
-    emit(data, args.json, render)
-
-
-def pr_summary(prs):
-    rows = []
-    for p in prs:
-        author = p.get("author") or {}
-        if author.get("is_bot") or str(author.get("login", "")).endswith("[bot]"):
-            continue
-        c, m = parse_ts(p.get("createdAt")), parse_ts(p.get("mergedAt"))
-        if not (c and m):
-            continue
-        reviews = sorted(t for t in (parse_ts(r.get("submittedAt")) for r in p.get("reviews") or []
-                                     if (r.get("author") or {}).get("login") != author.get("login")) if t)
-        first = reviews[0] if reviews else None
-        rows.append({"lead": m - c, "to_review": (first - c) if first else None,
-                     "review_to_merge": (m - first) if first else None,
-                     "size": (p.get("additions") or 0) + (p.get("deletions") or 0)})
-    def col(k):
-        return [r[k] for r in rows if r[k] is not None]
-    return {
-        "merged": len(rows),
-        "no_github_review": sum(1 for r in rows if r["to_review"] is None),
-        "lead_p50_s": pct(col("lead"), .5), "lead_p90_s": pct(col("lead"), .9),
-        "to_first_review_p50_s": pct(col("to_review"), .5), "to_first_review_p90_s": pct(col("to_review"), .9),
-        "review_to_merge_p50_s": pct(col("review_to_merge"), .5),
-        "size_p50_lines": pct(col("size"), .5), "size_p90_lines": pct(col("size"), .9),
-    }
-
-
-def cmd_pr(args):
-    root = resolve_root(args.repo_path)
-    slug = args.repo or github_slug(root)
-    if not slug:
-        sys.exit("pr: no GitHub remote; pass --repo owner/name")
-    since = (datetime.now(timezone.utc) - timedelta(days=args.days)).strftime("%Y-%m-%d")
-    prs = gh_json(["pr", "list", "-R", slug, "--state", "merged", "--search", f"merged:>={since}", "-L",
-                   str(args.limit), "--json", "number,createdAt,mergedAt,reviews,author,additions,deletions"], 300)
-    data = {"repo": slug, "days": args.days, "fetched": len(prs), "limit_hit": len(prs) >= args.limit,
-            **pr_summary(prs),
-            "method": "human-authored merged PRs; lead = created → merged (PR lead time, not commit → prod); "
-                      "first review = first review by someone other than the author"}
-    save_state(root, "pr.json", data)
-
-    def render(d):
-        return "\n".join([
-            f"PRs: {d['repo']}, merged in the last {d['days']} days: {d['merged']}"
-            + (" (limit hit: raise --limit)" if d["limit_hit"] else ""),
-            f"  lead time (open → merge):  p50 {fmt_s(d['lead_p50_s'])}, p90 {fmt_s(d['lead_p90_s'])}",
-            f"  open → first review:       p50 {fmt_s(d['to_first_review_p50_s'])}, p90 {fmt_s(d['to_first_review_p90_s'])}",
-            f"  first review → merge:      p50 {fmt_s(d['review_to_merge_p50_s'])}",
-            f"  merged with no GitHub review by someone else: {d['no_github_review']} (review may happen elsewhere, e.g. a CI review gate)",
-            f"  size (lines changed):      p50 {d['size_p50_lines']}, p90 {d['size_p90_lines']}",
-            f"method: {d['method']}"])
-
-    emit(data, args.json, render)
-
-
-# ---------------------------------------------------------------- score
-
-def cmd_score(args):
-    root = resolve_root(args.repo)
-    key_dir = STATE_DIR / repo_key(root)
-    fr = load_json(key_dir / "friction.json")
-    ci = load_json(key_dir / "ci.json")
-    pr = load_json(key_dir / "pr.json")
-    ag = load_json(key_dir / "agents.json")
-    records = read_ledger(root)
-    names = []
-    for r in records:
-        if r["name"] not in names:
-            names.append(r["name"])
-    benches = [compare(records, n) for n in names]
-    inner, outer = [], []
-
-    def add(lst, metric, value, source, at):
-        lst.append({"metric": metric, "value": value, "source": source, "as_of": (at or "")[:10]})
-
-    for c in benches:
-        l = c["latest"]
-        add(inner, f"bench: {c['name']}", f"{fmt_s(l['median_s'])} median"
-            + ("" if c["delta_pct"] is None else f" ({c['delta_pct']:+.1f}% vs baseline)"), "devx bench", l["at"])
-    if fr:
-        add(inner, "agent Bash wait", f"{fmt_s(fr['bash_wait_s'])} over {fr['days']}d, {fr['sessions']} sessions",
-            "devx friction", fr.get("saved_at"))
-        for t in fr["tags"][:5]:
-            add(inner, f"agent wait: {t['tag']}", f"{fmt_s(t['total_s'])} total, p50 {fmt_s(t['p50_s'])}, n={t['n']}",
-                "devx friction", fr.get("saved_at"))
-    else:
-        add(inner, "agent wait (transcripts)", "missing — run devx.py friction", "-", None)
-    if ci:
-        tot = sum(w["total_s"] for w in ci["workflows"])
-        add(outer, "CI run wall time (sum)", f"{fmt_s(tot)} over {ci['days']}d, {ci['runs_fetched']} runs", "devx ci", ci.get("saved_at"))
-        for w in ci["workflows"][:3]:
-            add(outer, f"CI: {w['workflow'][:40]}", f"p50 {fmt_s(w['p50_s'])}, fail {w['fail_pct']}%, rerun {w['rerun_pct']}%",
-                "devx ci", ci.get("saved_at"))
-    else:
-        add(outer, "CI", "missing — run devx.py ci", "-", None)
-    if pr:
-        add(outer, "PR lead time", f"p50 {fmt_s(pr['lead_p50_s'])}, p90 {fmt_s(pr['lead_p90_s'])} ({pr['merged']} PRs)",
-            "devx pr", pr.get("saved_at"))
-        add(outer, "time to first review", f"p50 {fmt_s(pr['to_first_review_p50_s'])}", "devx pr", pr.get("saved_at"))
-    else:
-        add(outer, "PR flow", "missing — run devx.py pr", "-", None)
-    agents = []
-    if ag:
-        q, o, st = ag["quality"], ag["output"], ag["steering"]
-        add(agents, "sessions → linked PRs", f"{ag['sessions']} → {o['prs']} ({o['sessions_with_pr']} sessions with a PR)",
-            "devx agents", ag.get("saved_at"))
-        add(agents, "tool error rate", f"{q['tool_error_pct']}% of {q['tool_calls']} calls", "devx agents", ag.get("saved_at"))
-        add(agents, "failed edits", f"{q['edit_error_pct']}% of {q['edits']}", "devx agents", ag.get("saved_at"))
-        add(agents, "context compactions", f"{st['compactions']} in {st['sessions_compacted']} sessions", "devx agents", ag.get("saved_at"))
-        if ag["cost"]["per_pr_usd"]:
-            add(agents, "recorded cost per linked PR", f"${ag['cost']['per_pr_usd']} (API list price)", "devx agents", ag.get("saved_at"))
-    else:
-        add(agents, "agent effectiveness", "missing — run devx.py agents", "-", None)
-    data = {"repo": str(main_checkout(root)), "inner_loop": inner, "outer_loop": outer, "agents": agents}
-
-    def render(d):
-        return "\n".join([f"scorecard: {d['repo']}", "", "inner loop (edit → feedback):",
-                          table([[m["metric"], m["value"], m["source"], m["as_of"]] for m in d["inner_loop"]],
-                                ["metric", "value", "source", "as of"]),
-                          "", "outer loop (PR → merge):",
-                          table([[m["metric"], m["value"], m["source"], m["as_of"]] for m in d["outer_loop"]],
-                                ["metric", "value", "source", "as of"]),
-                          "", "agent effectiveness:",
-                          table([[m["metric"], m["value"], m["source"], m["as_of"]] for m in d["agents"]],
-                                ["metric", "value", "source", "as of"])])
 
     emit(data, args.json, render)
 
@@ -1696,14 +2115,15 @@ def main(argv=None):
     p.add_argument("--no-global", action="store_true", help="skip ~/.claude checks")
     p.set_defaults(fn=cmd_ai)
 
-    p = common(sub.add_parser("friction", help="where agent sessions spent time (transcripts)"))
+    p = common(sub.add_parser("friction", help="signals, hook cost and waits from agent sessions (transcripts)"))
     p.add_argument("--days", type=int, default=30)
     p.add_argument("--top", type=int, default=20)
     p.set_defaults(fn=cmd_friction)
 
-    p = common(sub.add_parser("agents", help="agent effectiveness: output, errors, steering, tokens (transcripts)"))
+    p = common(sub.add_parser("tokens", help="token cost per feature and where the context goes (transcripts)"))
     p.add_argument("--days", type=int, default=30)
-    p.set_defaults(fn=cmd_agents)
+    p.add_argument("--top", type=int, default=10)
+    p.set_defaults(fn=cmd_tokens)
 
     p = common(sub.add_parser("bench", help="time a workflow; keep a ledger"))
     p.add_argument("name", nargs="?", help="workflow name; the command to time follows --")
@@ -1717,19 +2137,12 @@ def main(argv=None):
     p.add_argument("--dry-run", action="store_true", help="time it without recording")
     p.set_defaults(fn=cmd_bench)
 
-    for name, fn, helptext, limit in (("ci", cmd_ci, "GitHub Actions stats (read-only)", None),
-                                      ("pr", cmd_pr, "merged-PR flow stats (read-only)", 1000)):
-        p = common(sub.add_parser(name, help=helptext), repo=False)
-        p.add_argument("--repo", help="owner/name (default: the origin remote)")
-        p.add_argument("--repo-path", help="local repo path, for the remote and the state dir")
-        p.add_argument("--days", type=int, default=14 if name == "ci" else 30)
-        if name == "pr":
-            p.add_argument("--limit", type=int, default=limit)
-        p.add_argument("--top", type=int, default=15)
-        p.set_defaults(fn=fn)
-
-    p = common(sub.add_parser("score", help="scorecard from saved results"))
-    p.set_defaults(fn=cmd_score)
+    p = common(sub.add_parser("ci", help="GitHub Actions stats (read-only)"), repo=False)
+    p.add_argument("--repo", help="owner/name (default: the origin remote)")
+    p.add_argument("--repo-path", help="local repo path, for the remote")
+    p.add_argument("--days", type=int, default=14)
+    p.add_argument("--top", type=int, default=15)
+    p.set_defaults(fn=cmd_ci)
 
     p = sub.add_parser("check", help="cheap setup check; --hook for SessionStart")
     p.add_argument("--repo")

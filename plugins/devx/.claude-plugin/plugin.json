@@ -1,6 +1,6 @@
 {
   "name": "devx",
-  "description": "A staff-level developer-experience and platform engineer: find where engineers and their agents lose time, baseline it, set targets, land fixes after approval and re-measure. Measures how effective AI agent sessions are, fixes broken local environments and agent setups, and checks each repo's agent setup at session start.",
+  "description": "A platform and developer-experience engineer: finds where engineers and their agents lose time and tokens (friction signals, hook cost, slow steps, token cost per feature), deletes what doesn't pay for itself, fixes the rest with before/after numbers, fixes broken local environments and agent setups, and checks each repo's agent setup at session start.",
   "version": "0.1.0",
   "author": {
     "name": "apato"
