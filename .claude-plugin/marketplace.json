@@ -117,6 +117,13 @@
       "description": "A platform and developer-experience engineer: finds where engineers and their agents lose time and tokens, deletes what doesn't pay for itself, fixes the rest with before/after numbers, and fixes broken local environments and agent setups.",
       "category": "productivity",
       "keywords": ["devx", "developer-experience", "platform-engineering", "local-development", "performance", "ci", "agents"]
+    },
+    {
+      "name": "crew",
+      "source": "./plugins/crew",
+      "description": "Subagents with their checks built in: a builder that proves its work, a read-only reviewer, a UI tester that uses the app like a real person, a copy reviewer, and a blind A/B judge.",
+      "category": "productivity",
+      "keywords": ["agents", "subagents", "review", "testing", "qa", "copy", "judge"]
     }
   ]
 }
