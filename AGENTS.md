@@ -1,6 +1,6 @@
 # claude-plugins
 
-Andre's personal Claude Code plugin marketplace (`apato-plugins`, GitHub `anpato/claude-plugins`). Plugins: `adversary`, `devx`, `offload`, `recall`, `rubber-ducky`, `squad`, `todo`.
+Andre's personal Claude Code plugin marketplace (`apato-plugins`, GitHub `anpato/claude-plugins`). Plugins: `adversary`, `crew`, `devx`, `offload`, `recall`, `rubber-ducky`, `squad`, `todo`.
 
 ## Layout
 - `.claude-plugin/marketplace.json`: the catalog; every plugin needs an entry here (`source: ./plugins/<name>`).
@@ -8,7 +8,7 @@ Andre's personal Claude Code plugin marketplace (`apato-plugins`, GitHub `anpato
 - `plugins/<name>/skills/<skill>/SKILL.md`: skills (adversary, offload, recall, rubber-ducky).
 - `plugins/{recall,squad,todo}/hooks/`: TypeScript "mod" panes (`register.tsx`, `register.test.ts(x)`, `hooks.json`); types come from `.claude-plugin/types` or `types/`.
 - `plugins/offload/scripts/offload.py`, `plugins/recall/scripts/recall.py`, `plugins/devx/scripts/devx.py`: Python helpers; tests in each plugin's `tests/`.
-- `plugins/devx/agents/devx.md`: the only plugin agent here; `plugins/devx/hooks/hooks.json` is a command hook (SessionStart), not a mod pane.
+- Plugin agents: `plugins/devx/agents/devx.md` and `plugins/crew/agents/*.md` (builder, reviewer, ui-tester, copy-reviewer, judge; their `skills:` preload skills from `~/.claude/skills` and other plugins). `plugins/devx/hooks/hooks.json` is a command hook (SessionStart), not a mod pane.
 
 ## Commands
 - `claude plugin validate .` (marketplace) or `claude plugin validate plugins/<name>` (README.md "Developing locally").
