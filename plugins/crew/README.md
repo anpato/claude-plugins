@@ -17,7 +17,7 @@ Or, with the marketplace already added: `command claude plugin install crew@apat
 |---|---|---|---|
 | `crew:builder` | default (Sonnet) | Building or fixing from a written brief | Report a check it didn't run, or a screenshot it didn't open |
 | `crew:reviewer` | Opus | Reviewing a diff or a builder's work against its brief or findings | Edit the code under review |
-| `crew:ui-tester` | Opus | Playtests, UI sweeps, screenshot parity: using the running app like a real person | Fix code |
+| `crew:ui-tester` | default (Sonnet) | Playtests, UI sweeps, screenshot parity: using the running app like a real person | Fix code |
 | `crew:copy-reviewer` | Opus | Reviewing user-facing strings for facts, consistency and voice | Edit files |
 | `crew:judge` | Opus | Blind A/B comparisons against a rubric. Run it twice with the order swapped | Guess which candidate is new |
 
