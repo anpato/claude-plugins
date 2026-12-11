@@ -1,7 +1,7 @@
 {
   "name": "crew",
   "description": "Subagents with their checks built in, to use instead of general-purpose: a builder that proves its work, a read-only reviewer, a UI tester that uses the app like a real person, a copy reviewer, and a blind A/B judge.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": {
     "name": "apato"
   },
