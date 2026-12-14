@@ -47,6 +47,13 @@ Runs under `~/.cache/offload/runs/*/run.json` (checked every 5 s, only if the di
 that this session started (their `session_id` matches) appear as `offload` rows: `prepared` or `running` runs while live, and `ok`, `failed` or `timeout`
 runs for an hour after they end. A missing or malformed `run.json` is skipped.
 
+## Concierge worker runs
+
+Runs the `worker` skill started on the Concierge server's cluster appear as `worker` rows the same way, from
+`~/.cache/concierge/worker-runs/*/run.json` (same fields as offload's). The skill's script keeps the file current
+while it waits: `running`, then `ok`, `failed` or `timeout`. A worker row shows its name, the cluster it runs on and
+its elapsed time; there is no context bar, since the pod's agent reports none.
+
 ## Install
 
 ```bash
