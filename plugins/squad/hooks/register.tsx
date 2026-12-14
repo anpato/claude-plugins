@@ -36,13 +36,19 @@ const openable = atom({ plugin: 'squad', key: 'openable' } as const, [])
 const contextWindow = atom({ plugin: 'squad', key: 'contextWindow' } as const, 0)
 const isFinishedCollapsed = atom({ plugin: 'squad', key: 'isFinishedCollapsed' } as const, false)
 const hasPixels = atom({ plugin: 'squad', key: 'hasPixels' } as const, false)
-// Offload runs read from disk, shown as rows beside the subagents.
+// Offload runs and Concierge worker runs, read from disk, shown as rows beside the subagents.
 const offloadRuns = atom({ plugin: 'squad', key: 'offloadRuns' } as const, [])
 
 const DEFAULT_STALL_AFTER_SEC = 120
 const STALL_COLOR = '#e5c07b'
 const OFFLOAD_POLL_MS = 5000
-const OFFLOAD_RUNS_DIR = '.cache/offload/runs'
+// Where runs are read from, under $HOME, and what their rows are labelled. Both write the same run.json fields
+// (offload's; the `worker` skill writes them for runs on the Concierge server's cluster).
+const RUN_DIRS = [
+  { dir: '.cache/offload/runs', type: 'offload' },
+  { dir: '.cache/concierge/worker-runs', type: 'worker' },
+] as const
+const isRunRow = (type: string | undefined): boolean => type === 'offload' || type === 'worker'
 
 // A finished agent's row is dropped this long after it ended.
 const FINISHED_ROW_TTL_MS = 60 * 60 * 1000
@@ -138,7 +144,7 @@ const stallAfterMs = (value: unknown): number =>
 // A running subagent that has made no tool call or model request for too long.
 // Offload runs report no activity, so they are never flagged.
 const isIdle = (a: SquadAgent, now: number, limitMs: number): boolean =>
-  a.status === 'running' && a.type !== 'offload' && now - (a.lastActivityAt ?? a.startedAt) > limitMs
+  a.status === 'running' && !isRunRow(a.type) && now - (a.lastActivityAt ?? a.startedAt) > limitMs
 
 const idleLabel = (a: SquadAgent, now: number): string => {
   const sec = Math.floor((now - (a.lastActivityAt ?? a.startedAt)) / 1000)
@@ -161,7 +167,7 @@ const offloadUsage = (v: unknown): SquadUsage => {
 
 // One offload run.json as a row, or undefined when it is malformed, too old or
 // started by another session. Missing fields are unknown, never an error.
-const offloadRow = (raw: unknown, now: number, sessionId: string): SquadAgent | undefined => {
+const offloadRow = (raw: unknown, now: number, sessionId: string, type: string): SquadAgent | undefined => {
   if (typeof raw !== 'object' || raw === null) return undefined
   const r = raw as Record<string, unknown>
   const runId = asText(r.run_id)
@@ -170,9 +176,9 @@ const offloadRow = (raw: unknown, now: number, sessionId: string): SquadAgent | 
   const created = asSeconds(r.created)
   const isLive = state === 'running' || state === 'prepared'
   const base = {
-    id: `offload:${runId}`,
+    id: `${type}:${runId}`,
     title: asText(r.slug) ?? runId,
-    type: 'offload',
+    type,
     model: asText(r.model) ?? '',
     toolCalls: typeof r.tool_calls === 'number' ? r.tool_calls : undefined,
     usage: offloadUsage(r.usage),
@@ -190,30 +196,37 @@ const offloadRow = (raw: unknown, now: number, sessionId: string): SquadAgent | 
   return { ...base, status: state === 'ok' ? 'done' : 'failed', startedAt: created * 1000, endedAt }
 }
 
-// Reads this session's runs from ~/.cache/offload/runs/*/run.json. Any failure yields no rows.
+// Reads this session's runs from each of RUN_DIRS (*/run.json). A failure in one directory yields no rows from it.
 const readOffloadRuns = async ($: EngineInterface, now: number): Promise<SquadAgent[]> => {
+  let home: string | undefined
+  let sessionId: string
   try {
-    const home = await $.env.get('HOME')
-    if (!home) return []
-    const sessionId = await $.session.id()
-    const dir = `${home}/${OFFLOAD_RUNS_DIR}`
-    if (!(await $.fs.exists(dir))) return []
-    const entries = await $.fs.list(dir)
-    const rows: SquadAgent[] = []
-    for (const entry of entries) {
-      if (entry.kind !== 'dir') continue
-      try {
-        const text = await $.fs.read(`${dir}/${entry.name}/run.json`)
-        const row = offloadRow(JSON.parse(typeof text === 'string' ? text : ''), now, sessionId)
-        if (row !== undefined) rows.push(row)
-      } catch {
-        // a missing or malformed run.json skips that run only
-      }
-    }
-    return rows.sort((a, b) => a.startedAt - b.startedAt)
+    home = await $.env.get('HOME')
+    sessionId = await $.session.id()
   } catch {
     return []
   }
+  if (!home) return []
+  const rows: SquadAgent[] = []
+  for (const { dir: relative, type } of RUN_DIRS) {
+    try {
+      const dir = `${home}/${relative}`
+      if (!(await $.fs.exists(dir))) continue
+      for (const entry of await $.fs.list(dir)) {
+        if (entry.kind !== 'dir') continue
+        try {
+          const text = await $.fs.read(`${dir}/${entry.name}/run.json`)
+          const row = offloadRow(JSON.parse(typeof text === 'string' ? text : ''), now, sessionId, type)
+          if (row !== undefined) rows.push(row)
+        } catch {
+          // a missing or malformed run.json skips that run only
+        }
+      }
+    } catch {
+      // an unreadable directory skips that directory only
+    }
+  }
+  return rows.sort((a, b) => a.startedAt - b.startedAt)
 }
 
 const stepsLabel = (a: SquadAgent): string => {
@@ -468,8 +481,8 @@ export const register: Register = (on, options) => {
         ) : (
           <Text color={FAILED_COLOR}>✗</Text>
         )
-      // An offload worker's window is its own model's; without one (a cloud run) there is no honest percentage.
-      const w = a.type === 'offload' ? (a.contextWindow ?? 0) : window
+      // An offload worker's window is its own model's; without one (a cloud run, a worker pod) there is no honest percentage.
+      const w = isRunRow(a.type) ? (a.contextWindow ?? 0) : window
       const ctx = w > 0 ? `ctx ${Math.round((a.contextTokens / w) * 100)}% · ` : ''
       const meta = `${ctx}${formatTokens(totalTokens(a.usage))} · ${formatDuration((a.endedAt ?? now) - a.startedAt)}`
 

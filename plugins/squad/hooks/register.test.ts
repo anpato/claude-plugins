@@ -3,7 +3,7 @@ import { expect, mock, test } from 'claude-code/testing'
 const PLUGIN = 'squad'
 const STEP = 'mcp__squad__step'
 const pane = { title: '', isFocused: false, bodyColumns: 52, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} } as const
-const band = { hasSurvey: false, isWorking: true, maxRows: 4, bodyColumns: 100, scroll: { offset: 0, bodyRows: 4 }, view: {} } as const
+const band = { hasSurvey: false, isCollapsed: false, isWorking: true, maxRows: 4, bodyColumns: 100, scroll: { offset: 0, bodyRows: 4 }, view: {} } as const
 
 // The bar's sweep ticks every 100ms, so long waits are taken a few minutes at a
 // time: the mock clock refuses one advance that crosses too many timers.
@@ -374,8 +374,8 @@ test('offload polling is throttled and never breaks the panel', async ($, on) =>
   sessionStub(on)
   let listed = 0
   on('fs.exists', () => ({ value: true }))
-  on('fs.list', () => {
-    listed++
+  on('fs.list', (_$, e) => {
+    if (e.path.endsWith('/offload/runs')) listed++
     throw new Error('EACCES')
   })
   on('agent.spawn', () => ({ model: 'claude-sonnet-5-5', agentId: 'o1' }))
@@ -387,6 +387,46 @@ test('offload polling is throttled and never breaks the panel', async ($, on) =>
   expect(listed).toBeLessThanOrEqual(5)
   const ui = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'Pane', requestId: 'squad', props: pane })
   expect(await ui.find({ text: /Still here/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('Concierge worker runs show as worker rows beside offload runs', async ($, on) => {
+  const clock = mock.clock(on, { now: 10_000_000 })
+  mock.env(on, { HOME: '/home/u' })
+  sessionStub(on)
+  const nowS = 10_000
+  const dirs: Record<string, Record<string, string>> = {
+    '/home/u/.cache/offload/runs': { o1: runJson({ run_id: 'o1', slug: 'offloaded', status: 'running', created: nowS - 20 }) },
+    '/home/u/.cache/concierge/worker-runs': {
+      w1: runJson({ run_id: 'w1', slug: 'fix-the-flake', model: 'homelab pod', status: 'running', created: nowS - 75 }),
+      w2: runJson({ run_id: 'w2', slug: 'failed-run', model: 'homelab pod', status: 'failed', created: nowS - 600, ended_at: nowS - 300 }),
+      w3: runJson({ run_id: 'w3', slug: 'not-mine', status: 'running', created: nowS - 5, session_id: 'them' }),
+    },
+  }
+  on('fs.exists', (_$, e) => ({ value: e.path in dirs }))
+  on('fs.list', (_$, e) => ({ value: Object.keys(dirs[e.path] ?? {}).map(name => ({ name, kind: 'dir', size: 0, mtimeMs: 0, isLink: false })) }) as never)
+  on('fs.read', (_$, e) => {
+    const [dir, name] = [e.path.split('/').slice(0, -2).join('/'), e.path.split('/').slice(-2)[0] ?? '']
+    return { value: dirs[dir]?.[name] ?? '' } as never
+  })
+  await startSession($)
+  await clock.advance(5_000)
+
+  const ui = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'Pane', requestId: 'squad', props: pane })
+  expect(await ui.find({ text: /fix-the-flake/ })).toBeDefined()
+  expect(await ui.find({ text: /worker/ })).toBeDefined()
+  expect(await ui.find({ text: /offloaded/ })).toBeDefined()
+  expect(await ui.find({ text: /failed-run/ })).toBeDefined()
+  expect(await ui.find({ text: /not-mine/ })).toBeUndefined()
+  // A worker run has no context window to measure against: tokens and time, no percentage.
+  expect(await ui.find({ text: /ctx \d+%/ })).toBeUndefined()
+  const bar = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'AbovePrompt', props: band })
+  // The band counts finished runs, failed ones included, as done.
+  expect(await bar.find({ text: /squad · 2 running · 1 done/ })).toBeDefined()
+  await bar.unmount()
+  // Like offload runs, worker runs are never flagged idle: the pod works on its own.
+  await advanceMinutes(clock, 5)
+  expect(await ui.find({ text: /idle/ })).toBeUndefined()
   await ui.unmount()
 })
 
