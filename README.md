@@ -11,7 +11,7 @@ lives under [`plugins/`](./plugins) and is registered in
 | [`retro`](./plugins/retro) | Review outcomes, agent and user mistakes, tooling friction, and source-of-truth gaps, with evidence and concrete fixes (`/retro:retro`). |
 | [`clear-writing`](./plugins/clear-writing) | Write, edit, and review clear, concise, accurate docs, with guidance for each document type. |
 | [`rubber-ducky`](./plugins/rubber-ducky) | Socratic problem-solving companion — think a problem through before writing code, with sub-skills for root-cause, tradeoffs, decomposition, decision matrices, and ADRs. |
-| [`adversary`](./plugins/adversary) | Adversarial reviewer and red-teamer — attack a PR/diff (`adversarial-review`) or pre-mortem a design before building it (`red-team-build`). |
+| [`adversary`](./plugins/adversary) | Adversarial reviewer and red-teamer — attack a PR/diff (`adversarial-review`) pre-mortem a design before building it (`red-team-build`), or hand a plan file to a separate reviewer agent (`red-team-plan`). |
 | [`squad`](./plugins/squad) | Live panel of your subagents as tiny animated vehicles — what each is doing, model, steps, context and time (`/squad`). |
 | [`worktrees`](./plugins/worktrees) | Browse the current repository's linked worktrees with summaries, local changes, storage usage, and GitHub PR status (`/worktrees`). |
 | [`recall`](./plugins/recall) | Pull a past session from any directory into the current one — a pane to browse and search sessions across all projects and load one as context (`/recall`), plus a skill (`/recall:find-session`). |
