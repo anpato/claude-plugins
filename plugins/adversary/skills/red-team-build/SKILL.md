@@ -5,7 +5,8 @@ description: >-
   attack the architecture, and surface hidden assumptions and edge cases so they get handled up
   front instead of in production. Triggers on: "pre-mortem", "stress-test this design", "what
   could break this", "poke holes in my plan", "am I missing anything", "red team this", "before
-  I build this", "will this scale", "what are the failure modes", "attack my design".
+  I build this", "will this scale", "what are the failure modes", "attack my design". This runs
+  in the current session; to have a separate agent review a plan file, use red-team-plan.
 user-invocable: true
 ---
 

@@ -121,9 +121,9 @@
     {
       "name": "crew",
       "source": "./plugins/crew",
-      "description": "Subagents with their checks built in: a builder that proves its work, a read-only reviewer, a UI tester that uses the app like a real person, a copy reviewer, and a blind A/B judge.",
+      "description": "Subagents with their checks built in: a builder that proves its work, a read-only reviewer, a red-teamer for plans, a UI tester that uses the app like a real person, a copy reviewer, and a blind A/B judge.",
       "category": "productivity",
-      "keywords": ["agents", "subagents", "review", "testing", "qa", "copy", "judge"]
+      "keywords": ["agents", "subagents", "review", "red-team", "testing", "qa", "copy", "judge"]
     }
   ]
 }
