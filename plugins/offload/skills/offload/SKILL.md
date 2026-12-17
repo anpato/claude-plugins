@@ -110,4 +110,6 @@ If `status` is `init_check_failed` (claude), `ref_violation` or `error`, stop an
 
 Tell the user what was built, the test output, your findings, the `est_cost_usd` (null for codex), and a recommendation.
 
+Run folders clean up after themselves: a run keeps only what `diff` and `test` need, and the next `run` deletes folders untouched for 7 days (listed in `pruned_runs`). The branch stays in the repo; review an older run there with `git diff <base_sha> offload/<slug>`.
+
 **Merge and discard need the user's explicit confirmation.** `git merge offload/<slug>` happens only after the user says go. `offload.py discard` happens only after the user confirms. Never merge, push or open a PR on your own.
