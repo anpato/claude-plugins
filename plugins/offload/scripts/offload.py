@@ -45,6 +45,10 @@ DEFAULT_BASE_URL = "http://localhost:11434"
 DEFAULT_MAX_TURNS = 60
 DEFAULT_TIMEOUT_MIN = 45
 DEFAULT_MAX_THINKING = 8000
+# A finished run's folder is deleted at the next `run` once it has been untouched this long.
+RUN_KEEP_DAYS = 7
+# The run folder's parts only the worker needs; deleted once its work is fetched (slim_run).
+SCRATCH_DIRS = ("src", "tmp", "home")
 UNTRUSTED_LIMIT = 4096
 SAFE_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
 # First on the worker's PATH only (never the helper's): the real python3/git, not the xcrun shims.
@@ -971,9 +975,17 @@ def cmd_run(args, ohome):
         model = args.model or DEFAULT_MODEL
         base = resolve_base_url(args.base_url)
 
+    pruned = prune_old_runs(ohome)
     ctx = prepare_run(args.repo, slug, ohome, kind, worker_bin, model, base, args.max_thinking_tokens,
                       args.max_turns, context_tokens)
     rec = ctx["record"]
+
+    def slim(out):
+        # Failing to free space must not fail a run whose work is already in the repo.
+        try:
+            slim_run(ctx["run_dir"])
+        except OSError as e:
+            out["cleanup_error"] = sanitize_untrusted(str(e), 300)
 
     def finish(status, extra=None):
         rec["status"] = status
@@ -986,7 +998,8 @@ def cmd_run(args, ohome):
            "base_sha": ctx["base_sha"], "head_sha": None, "kind": kind, "model": model, "turns": 0,
            "duration_s": 0, "usage": {"input": 0, "cache_read": 0, "output": 0}, "est_cost_usd": None,
            "untrusted_diffstat": "", "untrusted_sensitive_paths": [], "untrusted_worker_text": "",
-           "format_chars": 0, "survivors_killed": [], "log_path": os.path.join(ctx["run_dir"], "worker.jsonl")}
+           "format_chars": 0, "survivors_killed": [], "log_path": os.path.join(ctx["run_dir"], "worker.jsonl"),
+           "pruned_runs": pruned}
     head = None
     try:
         init_worker_git(ctx)
@@ -998,6 +1011,7 @@ def cmd_run(args, ohome):
             out.update(status="init_check_failed", init_problems=problems)
             finish("init_check_failed", {"init_problems": problems, "usage": w["usage"],
                                          "survivors_killed": w["survivors_killed"]})
+            slim(out)
             out["duration_s"] = rec["duration_s"]
             emit(out)
             return 1
@@ -1027,6 +1041,7 @@ def cmd_run(args, ohome):
         finish(status, {"head_sha": head, "usage": w["usage"], "turns": w["turns"],
                         "est_cost_usd": out["est_cost_usd"], "untrusted_sensitive_paths": sens,
                         "survivors_killed": w["survivors_killed"]})
+        slim(out)
     except BaseException as e:
         finish("error", {"error": sanitize_untrusted(f"{type(e).__name__}: {e}", 1000), "head_sha": head})
         raise
@@ -1054,6 +1069,45 @@ def _rmtree_force(path, run_dir):
         shutil.rmtree(path, onexc=handler)
     else:
         shutil.rmtree(path, onerror=handler)
+
+
+def slim_run(run_dir):
+    """Delete what only the worker needed: its checkout and build output (src), its HOME (downloaded
+    toolchains and dependencies) and its TMPDIR. These were 99% of a run folder (a Rust run kept ~14 GB).
+    The work is already in the source repo as offload/<slug>; diff and test read the bare repo `git/`,
+    and run.json and the logs stay. The empty folders are recreated because git and `test` use them as
+    HOME and TMPDIR."""
+    for name in SCRATCH_DIRS:
+        p = os.path.join(run_dir, name)
+        if os.path.islink(p) or os.path.isfile(p):
+            os.remove(p)
+        elif os.path.isdir(p):
+            _rmtree_force(p, run_dir)
+        os.mkdir(p, 0o700)
+
+
+def prune_old_runs(ohome, keep_s=RUN_KEEP_DAYS * 86400, now=None):
+    """Delete run folders with no activity for keep_s seconds. Their branches stay in the repos. A run can
+    last at most its timeout, so an old timestamp never belongs to a live run. Folders without a readable
+    run.json are skipped: a run still being prepared has none yet."""
+    now = time.time() if now is None else now
+    rdir = os.path.join(ohome, "runs")
+    removed = []
+    for name in sorted(os.listdir(rdir)) if os.path.isdir(rdir) else []:
+        if not RUN_ID_RE.match(name):
+            continue
+        try:
+            rec = load_run(ohome, name)
+        except OffloadError:
+            continue
+        stamps = [rec.get(k) for k in ("ended_at", "last_activity_at", "created")]
+        stamps = [s for s in stamps if isinstance(s, (int, float))]
+        if not stamps or now - max(stamps) < keep_s:
+            continue
+        rd = os.path.realpath(rec["run_dir"])
+        _rmtree_force(rd, rd)
+        removed.append(name)
+    return removed
 
 
 def cmd_test(args, ohome):

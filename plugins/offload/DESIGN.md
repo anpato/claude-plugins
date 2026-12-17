@@ -100,6 +100,16 @@ commands on the machine while it works. Use offload on repos and models you are 
 5. **Report.** `status` is `ok` / `timeout` / `failed` / `init_check_failed` (claude) / `ref_violation` /
    `error`. The output carries the diffstat, numstat, sensitive paths, the worker's summary text (all
    sanitized and marked untrusted), token usage, and `est_cost_usd` (null for codex).
+6. **Free the space** (`slim_run`). Once the work is in the source repo (any status but `error`), `src/`,
+   `home/` and `tmp/` are emptied: the worker's checkout and build output, and the toolchains and
+   dependencies it downloaded. They were 99% of a run folder (a Rust run kept about 14 GB). `git/`,
+   `run.json` and the logs stay, so `diff`, `test` and `discard` still work. A run that ends in `error`
+   keeps its folder for debugging.
+
+Before a run starts, `prune_old_runs` deletes every run folder with no activity for 7 days
+(`RUN_KEEP_DAYS`), whatever its status; the run reports them in `pruned_runs`. The branch `offload/<slug>`
+stays in the repo, so an older run is reviewed with `git diff <base_sha> offload/<slug>` there. Before
+this, nothing removed a folder except `discard`, and 75 runs had filled 493 GB (2026-12-17).
 
 ## `test` and `diff`
 

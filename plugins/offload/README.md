@@ -31,7 +31,7 @@ offload.py test --run ID -- python3 -m pytest   # run the committed code (NOT sa
 offload.py list | status --run ID | discard --run ID
 ```
 
-A run leaves the branch `offload/<slug>` in your repo. Nothing is merged or pushed; merge it yourself after review. Run data lives in `~/.cache/offload` (override with the global `--home DIR`, used by the tests).
+A run leaves the branch `offload/<slug>` in your repo. Nothing is merged or pushed; merge it yourself after review. Run data lives in `~/.cache/offload` (override with the global `--home DIR`, used by the tests). When a run ends, its folder keeps only what `diff`, `test` and `discard` need, and the next `run` deletes folders untouched for 7 days. The branch stays in your repo.
 
 ## Local GPU workers (claude kind)
 

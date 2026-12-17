@@ -422,3 +422,107 @@ def test_integration_test_and_discard(tmp_path):
     assert res["branch_deleted"] is True
     assert not os.path.exists(ctx["run_dir"])
     assert not offload.ref_exists(str(repo), "refs/heads/offload/feat", "/var/empty")
+
+
+# ------------------------------------------------------------------ freeing a run's disk space
+
+FAKE_CODEX_HEAVY = FAKE_CODEX.replace(
+    'open("new_feature.py", "w").write("x = 1\\n")',
+    'import os\n'
+    'open("new_feature.py", "w").write("x = 1\\n")\n'
+    'os.makedirs("target", exist_ok=True); open("target/big.bin", "wb").write(b"0" * 4096)\n'
+    'm = os.path.join(os.environ["HOME"], "go", "pkg", "mod", "x@v1")\n'
+    'os.makedirs(m); open(os.path.join(m, "a.go"), "w").write("package x\\n")\n'
+    'os.chmod(os.path.join(m, "a.go"), 0o444); os.chmod(m, 0o555)')
+
+
+def _ls(path):
+    return sorted(os.listdir(path))
+
+
+def test_slim_run_keeps_review_working(tmp_path, capsys):
+    wb = _fake_bin(tmp_path, "fake_codex", FAKE_CODEX_HEAVY)
+    repo, ohome, ctx, out, head, stat_out, paths = _run_flow(tmp_path, "codex", wb, None, None)
+    rd = ctx["run_dir"]
+    assert os.path.exists(os.path.join(rd, "src", "target", "big.bin"))
+    assert not os.access(os.path.join(rd, "home", "go", "pkg", "mod", "x@v1"), os.W_OK)
+    offload.slim_run(rd)
+    # the worker's checkout, build output and read-only module cache are gone; the empty folders stay
+    for d in offload.SCRATCH_DIRS:
+        assert _ls(os.path.join(rd, d)) == []
+    assert {"git", "run.json", "worker.jsonl"} <= set(_ls(rd))
+    # diff and test still work from the bare repo
+    offload.cmd_diff(type("A", (), {"run": ctx["run_id"], "paths": []}), ohome)
+    assert "new_feature.py" in capsys.readouterr().out
+    targs = type("A", (), {"run": ctx["run_id"], "timeout_s": 30,
+                           "test_cmd": ["--", sys.executable, "-c", "import new_feature; print(new_feature.x)"]})
+    offload.cmd_test(targs, ohome)
+    res = json.loads(capsys.readouterr().out)
+    assert res["exit_code"] == 0 and "1" in res["untrusted_output"]
+    # discard still removes the folder and the branch
+    rec = offload.load_run(ohome, ctx["run_id"])
+    rec["head_sha"] = head
+    offload.write_run_json(rd, rec)
+    assert offload.discard_run(ohome, ctx["run_id"])["branch_deleted"] is True
+    assert not os.path.exists(rd)
+
+
+def test_slim_run_removes_a_symlink_not_its_target(tmp_path):
+    rd = tmp_path / "run"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep")
+    rd.mkdir()
+    (rd / "src").symlink_to(outside)
+    offload.slim_run(str(rd))
+    assert (outside / "keep.txt").read_text() == "keep"
+    assert (rd / "src").is_dir() and not (rd / "src").is_symlink()
+
+
+def _fake_run(ohome, run_id, **stamps):
+    rd = os.path.join(ohome, "runs", run_id)
+    os.makedirs(os.path.join(rd, "src"))
+    offload.write_run_json(rd, dict({"run_id": run_id, "run_dir": rd, "slug": run_id.split("-", 1)[1]}, **stamps))
+    return rd
+
+
+def test_prune_old_runs(tmp_path):
+    ohome = str(tmp_path / "oh")
+    now = 1_000_000_000.0
+    day = 86400
+    old = _fake_run(ohome, "a" * 8 + "-old", created=now - 30 * day, ended_at=now - 8 * day)
+    recent_end = _fake_run(ohome, "b" * 8 + "-recent", created=now - 30 * day, ended_at=now - 1 * day)
+    running = _fake_run(ohome, "c" * 8 + "-running", created=now - 8 * day, last_activity_at=now - 60)
+    no_stamps = _fake_run(ohome, "d" * 8 + "-nostamps")
+    preparing = os.path.join(ohome, "runs", "e" * 8 + "-preparing")  # no run.json yet
+    os.makedirs(preparing)
+    stray = os.path.join(ohome, "runs", "not-a-run")
+    os.makedirs(stray)
+    assert offload.prune_old_runs(ohome, now=now) == ["a" * 8 + "-old"]
+    assert not os.path.exists(old)
+    for p in (recent_end, running, no_stamps, preparing, stray):
+        assert os.path.exists(p)
+
+
+def test_prune_old_runs_without_runs_folder(tmp_path):
+    assert offload.prune_old_runs(str(tmp_path / "missing")) == []
+
+
+def test_cmd_run_frees_space_and_prunes(tmp_path, monkeypatch, capsys):
+    wb = _fake_bin(tmp_path, "fake_codex", FAKE_CODEX_HEAVY)
+    monkeypatch.setattr(offload, "resolve_codex", lambda: wb)
+    repo = make_repo(tmp_path)
+    ohome = str(tmp_path / "oh")
+    stale = _fake_run(ohome, "f" * 8 + "-stale", ended_at=1.0)
+    brief = tmp_path / "b.md"
+    brief.write_text("build it")
+    code = offload.cmd_run(_args(kind="codex", repo=str(repo), brief=str(brief), slug="feat", timeout_min=1),
+                           ohome)
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0 and out["status"] == "ok", out
+    assert out["pruned_runs"] == ["f" * 8 + "-stale"] and not os.path.exists(stale)
+    assert "cleanup_error" not in out
+    rd = os.path.join(ohome, "runs", out["run_id"])
+    for d in offload.SCRATCH_DIRS:
+        assert _ls(os.path.join(rd, d)) == []
+    assert offload.ref_exists(str(repo), "refs/heads/offload/feat", "/var/empty")
