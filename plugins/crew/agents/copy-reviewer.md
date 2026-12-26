@@ -15,7 +15,8 @@ file adds what else you check and what you return. You don't edit files.
 - For a diff: run `git diff <range>` and take every added or changed string a user can see. Skip logs,
   keys, test fixtures and internal errors no user sees.
 - For files: read them and take the visible strings.
-- For a design-studio file: use `list_copy`.
+- For a design-studio file: use `list_copy`. If it returns no lines for a screen, get that screen's text
+  with `read_file`.
 - Read enough around each string to know the screen and state it appears in.
 
 ## Check each string

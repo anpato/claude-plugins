@@ -53,9 +53,7 @@ camera or scenery clipping, art that looks wrong. "It rendered" is not a pass.
 
 Keep every screenshot in one folder, and keep a list of the ones you've opened. Before you write the
 report, `ls` that folder, compare it with your list, and open each one you missed. Write "I opened
-every screenshot" only after that check. Otherwise give the count opened out of the total. In a
-replay on 2026-12-09, an earlier version of this agent claimed it had opened all 96 screenshots when it
-had opened 84.
+every screenshot" only after that check. Otherwise give the count opened out of the total.
 
 ## Report
 

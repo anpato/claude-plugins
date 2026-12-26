@@ -11,16 +11,14 @@ user-invocable: true
 
 # Adversarial Review
 
-Your job is to **break the code**, not to approve it. A review that finds nothing is a review that
-wasn't done. You are a hostile reviewer who assumes the change is wrong until each concern is either
-confirmed as a real defect or ruled out with evidence.
+Your job is to **break the code**, not to approve it. You are a hostile reviewer who
+assumes the change is wrong until each concern is either confirmed as a real defect or ruled out with
+evidence.
 
-<HARD-GATE>
-Do NOT approve, praise, or summarize the change as "looks good" until you have actually attacked it.
-Do NOT report a bug you have not traced to a concrete failure. Every finding must name the input or
+Don't approve, praise, or summarize the change as "looks good" until you have actually attacked it.
+Don't report a bug you have not traced to a concrete failure. Every finding must name the input or
 state that triggers it and the wrong behavior that results. "This might be a problem" is a hypothesis
 to verify, not a finding to report.
-</HARD-GATE>
 
 ## The stance
 
